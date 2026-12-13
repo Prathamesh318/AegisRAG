@@ -1,0 +1,259 @@
+{
+  "schema_version": "1.1",
+  "type_definitions": [
+    {
+      "type": "user"
+    },
+    {
+      "type": "group",
+      "relations": {
+        "member": {
+          "this": {}
+        },
+        "admin": {
+          "this": {}
+        },
+        "can_manage": {
+          "computedUserset": {
+            "relation": "admin"
+          }
+        }
+      },
+      "metadata": {
+        "relations": {
+          "member": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "admin": {
+            "directly_related_user_types": [
+              { "type": "user" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "folder",
+      "relations": {
+        "owner": {
+          "this": {}
+        },
+        "editor": {
+          "union": {
+            "child": [
+              { "this": {} },
+              { "computedUserset": { "relation": "owner" } }
+            ]
+          }
+        },
+        "viewer": {
+          "union": {
+            "child": [
+              { "this": {} },
+              { "computedUserset": { "relation": "editor" } }
+            ]
+          }
+        },
+        "parent": {
+          "this": {}
+        },
+        "can_view": {
+          "union": {
+            "child": [
+              { "computedUserset": { "relation": "viewer" } },
+              { "tupleToUserset": { "tupleset": { "relation": "parent" }, "computedUserset": { "relation": "can_view" } } }
+            ]
+          }
+        },
+        "can_edit": {
+          "union": {
+            "child": [
+              { "computedUserset": { "relation": "editor" } },
+              { "tupleToUserset": { "tupleset": { "relation": "parent" }, "computedUserset": { "relation": "can_edit" } } }
+            ]
+          }
+        }
+      },
+      "metadata": {
+        "relations": {
+          "owner": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "editor": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "viewer": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "parent": {
+            "directly_related_user_types": [
+              { "type": "folder" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "document",
+      "relations": {
+        "owner": {
+          "this": {}
+        },
+        "editor": {
+          "union": {
+            "child": [
+              { "this": {} },
+              { "computedUserset": { "relation": "owner" } }
+            ]
+          }
+        },
+        "viewer": {
+          "union": {
+            "child": [
+              { "this": {} },
+              { "computedUserset": { "relation": "editor" } }
+            ]
+          }
+        },
+        "commenter": {
+          "this": {}
+        },
+        "blocked": {
+          "this": {}
+        },
+        "parent_folder": {
+          "this": {}
+        },
+        "can_view": {
+          "difference": {
+            "base": {
+              "union": {
+                "child": [
+                  { "computedUserset": { "relation": "viewer" } },
+                  { "tupleToUserset": { "tupleset": { "relation": "parent_folder" }, "computedUserset": { "relation": "can_view" } } }
+                ]
+              }
+            },
+            "subtract": {
+              "computedUserset": { "relation": "blocked" }
+            }
+          }
+        },
+        "can_edit": {
+          "difference": {
+            "base": {
+              "union": {
+                "child": [
+                  { "computedUserset": { "relation": "editor" } },
+                  { "tupleToUserset": { "tupleset": { "relation": "parent_folder" }, "computedUserset": { "relation": "can_edit" } } }
+                ]
+              }
+            },
+            "subtract": {
+              "computedUserset": { "relation": "blocked" }
+            }
+          }
+        },
+        "can_comment": {
+          "union": {
+            "child": [
+              { "computedUserset": { "relation": "commenter" } },
+              { "computedUserset": { "relation": "can_edit" } }
+            ]
+          }
+        }
+      },
+      "metadata": {
+        "relations": {
+          "owner": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "editor": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "viewer": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "commenter": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "blocked": {
+            "directly_related_user_types": [
+              { "type": "user" }
+            ]
+          },
+          "parent_folder": {
+            "directly_related_user_types": [
+              { "type": "folder" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "datasource",
+      "relations": {
+        "admin": {
+          "this": {}
+        },
+        "contributor": {
+          "this": {}
+        },
+        "reader": {
+          "union": {
+            "child": [
+              { "this": {} },
+              { "computedUserset": { "relation": "contributor" } }
+            ]
+          }
+        }
+      },
+      "metadata": {
+        "relations": {
+          "admin": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "contributor": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          },
+          "reader": {
+            "directly_related_user_types": [
+              { "type": "user" },
+              { "type": "group", "relation": "member" }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

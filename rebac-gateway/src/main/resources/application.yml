@@ -1,0 +1,91 @@
+server:
+  port: 8080
+  servlet:
+    context-path: /
+
+spring:
+  application:
+    name: rebac-gateway
+
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 20MB
+
+  # ── JPA / Hibernate ──
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        format_sql: true
+    show-sql: false
+
+  # ── Flyway ──
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    baseline-version: "0"
+
+  # ── Jackson ──
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+    default-property-inclusion: non_null
+
+  # ── Security ──
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${KEYCLOAK_ISSUER_URI:http://localhost:8443/realms/rebac-rag}
+          jwk-set-uri: ${KEYCLOAK_JWKS_URI:http://localhost:8443/realms/rebac-rag/protocol/openid-connect/certs}
+
+# ── Actuator ──
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+  metrics:
+    tags:
+      application: rebac-gateway
+
+# ── OpenFGA ──
+openfga:
+  api-url: ${OPENFGA_API_URL:http://localhost:8081}
+  store-id: ${OPENFGA_STORE_ID:}
+  authorization-model-id: ${OPENFGA_MODEL_ID:}
+
+# ── App Configuration ──
+app:
+  rag-engine:
+    base-url: ${RAG_ENGINE_URL:http://localhost:8000}
+    timeout-seconds: 30
+
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:5173}
+
+  auth-cache:
+    ttl-seconds: ${AUTH_CACHE_TTL:300}
+    key-prefix: "auth:v1:"
+
+# ── Swagger / SpringDoc ──
+springdoc:
+  swagger-ui:
+    persist-authorization: false
+    oauth:
+      client-id: rag-api
+
+# ── Logging ──
+logging:
+  level:
+    com.rebac.gateway: DEBUG
+    org.springframework.security: INFO
+    org.hibernate.SQL: WARN

@@ -1,0 +1,31 @@
+# Dev profile — connects to Docker Compose services
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/rebac_rag
+    username: raguser
+    password: changeme_postgres_password
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 5
+      connection-timeout: 5000
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      timeout: 5000ms
+
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: guest
+    password: guest
+
+  jpa:
+    show-sql: true
+
+logging:
+  level:
+    com.rebac.gateway: DEBUG
+    org.hibernate.SQL: DEBUG
