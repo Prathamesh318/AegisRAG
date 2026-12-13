@@ -1,0 +1,185 @@
+"""
+LLM Gateway — Abstraction layer for LLM API calls.
+
+Provides a unified interface for generating responses from different
+LLM providers (OpenAI, OpenRouter, Azure OpenAI, etc.) with graceful
+fallback when API quotas/limits are reached.
+"""
+
+import hashlib
+import logging
+import math
+import re
+from typing import Any, Optional
+
+import openai
+
+from src.api.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+_openai_client: Optional[openai.AsyncOpenAI] = None
+
+
+def get_openai_client() -> openai.AsyncOpenAI:
+    """Get or create the OpenAI-compatible async client (supports OpenAI and OpenRouter)."""
+    global _openai_client
+    if _openai_client is None:
+        settings = get_settings()
+        base_url = settings.openai_base_url.strip()
+        if not base_url and settings.openai_api_key.startswith("sk-or-"):
+            base_url = "https://openrouter.ai/api/v1"
+        kwargs: dict[str, Any] = {"api_key": settings.openai_api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+        _openai_client = openai.AsyncOpenAI(**kwargs)
+    return _openai_client
+
+
+def _local_hash_embedding(text: str, dim: int) -> list[float]:
+    """Deterministic L2-normalized feature-hash embedding fallback."""
+    vec = [0.0] * dim
+    tokens = re.findall(r"[a-z0-9_]+", (text or "").lower())
+    if not tokens:
+        vec[0] = 1.0
+        return vec
+
+    features = list(tokens) + [f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1)]
+    for feat in features:
+        digest = hashlib.sha256(feat.encode("utf-8")).digest()
+        idx = int.from_bytes(digest[:4], "big") % dim
+        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+        vec[idx] += sign
+
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
+
+
+def _extractive_fallback(user_query: str, context_chunks: list[dict[str, Any]], reason: str) -> dict[str, Any]:
+    """Build a grounded answer directly from retrieved authorized chunks when LLM API is unavailable."""
+    snippets = []
+    for i, chunk in enumerate(context_chunks[:3], 1):
+        title = chunk.get("title") or chunk.get("document_id", "unknown")
+        content = (chunk.get("content") or "").strip().replace("\n", " ")
+        snippets.append(f"[{i}] ({title}): {content[:320]}")
+
+    answer = (
+        f"Grounded summary from your authorized documents for '{user_query}':\n\n"
+        + "\n\n".join(snippets)
+        + f"\n\n(Note: LLM synthesis fell back to extractive mode: {reason})"
+    )
+    return {
+        "response": answer,
+        "model": "extractive-fallback",
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "finish_reason": "fallback",
+    }
+
+
+async def generate_response(
+    system_prompt: str,
+    user_query: str,
+    context_chunks: list[dict[str, Any]],
+    max_tokens: int = 2048,
+    temperature: float = 0.1,
+) -> dict[str, Any]:
+    """
+    Generate an LLM response with provided context chunks.
+    """
+    settings = get_settings()
+    client = get_openai_client()
+    context_text = build_context(context_chunks)
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {user_query}"},
+    ]
+
+    if not settings.openai_api_key or settings.openai_api_key.startswith("sk-your-"):
+        return _extractive_fallback(user_query, context_chunks, "OPENAI_API_KEY not configured")
+
+    try:
+        completion = await client.chat.completions.create(
+            model=settings.openai_model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+        choice = completion.choices[0]
+        content = (choice.message.content or "").strip()
+        if not content:
+            reasoning = getattr(choice.message, "reasoning", None)
+            if isinstance(reasoning, str) and reasoning.strip():
+                content = reasoning.strip()
+
+        if not content:
+            return _extractive_fallback(user_query, context_chunks, "empty LLM completion")
+
+        usage = completion.usage
+        result = {
+            "response": content,
+            "model": completion.model or settings.openai_model,
+            "usage": {
+                "prompt_tokens": usage.prompt_tokens if usage else 0,
+                "completion_tokens": usage.completion_tokens if usage else 0,
+                "total_tokens": usage.total_tokens if usage else 0,
+            },
+            "finish_reason": choice.finish_reason or "stop",
+        }
+
+        logger.info(
+            f"LLM response generated: model={result['model']}, "
+            f"tokens={result['usage']['total_tokens']}"
+        )
+        return result
+
+    except Exception as e:
+        logger.warning(f"LLM generation failed, using extractive fallback: {e}")
+        return _extractive_fallback(user_query, context_chunks, str(e)[:180])
+
+
+async def generate_embedding(text: str) -> list[float]:
+    """Generate an embedding vector for a text string, falling back locally if API is unavailable."""
+    vectors = await generate_embeddings_batch([text])
+    return vectors[0]
+
+
+async def generate_embeddings_batch(texts: list[str]) -> list[list[float]]:
+    """Generate embeddings for a batch of texts, falling back to local feature hashing if needed."""
+    settings = get_settings()
+    if not texts:
+        return []
+
+    if settings.openai_api_key and not settings.openai_api_key.startswith("sk-your-"):
+        try:
+            client = get_openai_client()
+            response = await client.embeddings.create(
+                model=settings.openai_embedding_model,
+                input=texts,
+                dimensions=settings.embedding_dimensions,
+            )
+            return [item.embedding for item in response.data]
+        except Exception as e:
+            logger.warning(f"Remote embedding failed, using local hash embedding fallback: {e}")
+
+    return [_local_hash_embedding(t, settings.embedding_dimensions) for t in texts]
+
+
+def build_context(chunks: list[dict[str, Any]], max_tokens: int = 6000) -> str:
+    """Build a context string from retrieved chunks, staying within token limits."""
+    context_parts = []
+    total_tokens = 0
+
+    for i, chunk in enumerate(chunks, 1):
+        content = chunk.get("content", "")
+        token_count = chunk.get("token_count", len(content) // 4)
+
+        if total_tokens + token_count > max_tokens:
+            break
+
+        source = chunk.get("document_id", "unknown")
+        context_parts.append(f"[Source {i}: {source}]\n{content}\n")
+        total_tokens += token_count
+
+    return "\n".join(context_parts)

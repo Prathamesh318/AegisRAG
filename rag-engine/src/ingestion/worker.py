@@ -1,0 +1,147 @@
+"""
+RabbitMQ Ingestion Worker
+
+Consumes document ingestion messages from the `ingestion.documents` queue
+published by the Spring Boot rebac-gateway. Processes documents through
+the full ingestion pipeline: extraction → chunking → embedding → indexing.
+"""
+
+import asyncio
+import json
+import logging
+import threading
+from typing import Optional
+
+import pika
+
+from src.api.config import get_settings
+from src.ingestion.pipeline import ingest_document
+
+logger = logging.getLogger(__name__)
+
+
+class IngestionWorker:
+    """
+    RabbitMQ consumer that listens to the ingestion queue and processes
+    document ingestion requests from the Spring Boot gateway.
+    """
+
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None):
+        self.settings = get_settings()
+        self.loop = loop
+        self.connection = None
+        self.channel = None
+        self._thread = None
+
+    def start(self) -> None:
+        """Start the worker in a background thread."""
+        self._thread = threading.Thread(target=self._run, daemon=True, name="ingestion-worker")
+        self._thread.start()
+        logger.info("Ingestion worker started (background thread)")
+
+    def _run(self) -> None:
+        """Connect to RabbitMQ and start consuming."""
+        try:
+            params = pika.URLParameters(self.settings.rabbitmq_url)
+            self.connection = pika.BlockingConnection(params)
+            self.channel = self.connection.channel()
+
+            # Declare queue (idempotent — matches Spring Boot declaration)
+            self.channel.queue_declare(
+                queue=self.settings.ingestion_queue,
+                durable=True,
+                arguments={
+                    "x-dead-letter-exchange": "",
+                    "x-dead-letter-routing-key": f"{self.settings.ingestion_queue}.dlq",
+                    "x-message-ttl": 86400000,
+                },
+            )
+
+            # Set prefetch to 1 for fair dispatch
+            self.channel.basic_qos(prefetch_count=1)
+
+            self.channel.basic_consume(
+                queue=self.settings.ingestion_queue,
+                on_message_callback=self._on_message,
+                auto_ack=False,
+            )
+
+            logger.info(f"Listening on queue: {self.settings.ingestion_queue}")
+            self.channel.start_consuming()
+
+        except Exception as e:
+            logger.error(f"Ingestion worker error: {e}")
+
+    def _on_message(self, channel, method, properties, body: bytes) -> None:
+        """
+        Process an ingestion message.
+
+        Expected message body (JSON):
+        {
+            "document_id": "...",
+            "title": "...",
+            "file_path": "...",
+            "mime_type": "...",
+            "source_id": "..."
+        }
+        """
+        try:
+            message = json.loads(body.decode("utf-8"))
+            document_id = message.get("document_id", "unknown")
+            title = message.get("title", "")
+
+            logger.info(f"Processing ingestion: document_id={document_id}, title={title}")
+
+            coro = ingest_document(
+                document_id=document_id,
+                title=title,
+                file_path=message.get("file_path", ""),
+                mime_type=message.get("mime_type") or None,
+                source_id=message.get("source_id", ""),
+                content=message.get("content") or None,
+                content_base64=message.get("content_base64") or None,
+            )
+            if self.loop and self.loop.is_running():
+                chunk_count = asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=300)
+            else:
+                chunk_count = asyncio.run(coro)
+
+            self._update_status(document_id, "INDEXED", chunk_count)
+
+            # Acknowledge the message
+            channel.basic_ack(delivery_tag=method.delivery_tag)
+            logger.info(f"Ingestion completed: document_id={document_id}, chunks={chunk_count}")
+
+        except json.JSONDecodeError as e:
+            logger.error(f"Invalid JSON in ingestion message: {e}")
+            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+
+        except (FileNotFoundError, ValueError) as e:
+            logger.error(f"Ingestion failed permanently for document_id={message.get('document_id', 'unknown')}: {e}")
+            self._update_status(message.get("document_id", "unknown"), "ERROR", 0)
+            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+
+        except Exception as e:
+            logger.error(f"Ingestion processing failed ({type(e).__name__}): {e!r}")
+            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+
+    def _update_status(self, document_id: str, status: str, chunk_count: int = 0) -> None:
+        """
+        Callback to Spring Boot gateway to update document ingestion status.
+        """
+        try:
+            import httpx
+
+            url = f"{self.settings.gateway_base_url}/internal/documents/{document_id}/status"
+            httpx.put(url, json={"status": status, "chunkCount": chunk_count}, timeout=10)
+            logger.debug(f"Updated status for {document_id}: {status} (chunks={chunk_count})")
+        except Exception as e:
+            logger.warning(f"Failed to update status for {document_id}: {e}")
+
+    def stop(self) -> None:
+        """Stop the worker."""
+        if self.channel:
+            self.channel.stop_consuming()
+        if self.connection:
+            self.connection.close()
+        logger.info("Ingestion worker stopped")
