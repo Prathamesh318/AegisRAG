@@ -1,5 +1,6 @@
 package com.rebac.gateway.client;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -8,6 +9,7 @@ import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Component;
+import org.springframework.web.reactive.function.client.WebClient;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -32,6 +34,9 @@ public class OpenFgaClientWrapper {
     private final OpenFgaClient openFgaClient;
     private final ObjectMapper objectMapper;
 
+    @Value("${openfga.api-url}")
+    private String apiUrl;
+
     @Value("${openfga.store-id:}")
     private String configuredStoreId;
 
@@ -40,6 +45,7 @@ public class OpenFgaClientWrapper {
 
     private String storeId;
     private String authorizationModelId;
+    private WebClient httpClient;
 
     // ═══════════════════════════════════════════════════════════
     // STORE & MODEL SETUP
@@ -52,6 +58,7 @@ public class OpenFgaClientWrapper {
      */
     @PostConstruct
     public void initialize() {
+        this.httpClient = WebClient.builder().baseUrl(apiUrl).build();
         try {
             ensureStoreExists();
             ensureModelLoaded();
@@ -192,11 +199,17 @@ public class OpenFgaClientWrapper {
      * @param tuples list of tuples to write
      */
     public void writeTuples(List<ClientTupleKey> tuples) {
+        if (tuples == null || tuples.isEmpty()) return;
         try {
             var request = new ClientWriteRequest().writes(tuples);
             openFgaClient.write(request).get();
             log.debug("Wrote {} tuples to OpenFGA", tuples.size());
         } catch (Exception e) {
+            String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
+            if (msg.contains("already exists")) {
+                log.debug("Ignored duplicate tuple write ({} tuple(s))", tuples.size());
+                return;
+            }
             log.error("OpenFGA writeTuples failed for {} tuples", tuples.size(), e);
             throw new RuntimeException("Failed to write tuples to OpenFGA", e);
         }
@@ -208,15 +221,93 @@ public class OpenFgaClientWrapper {
      * @param tuples list of tuples to delete
      */
     public void deleteTuples(List<ClientTupleKeyWithoutCondition> tuples) {
+        if (tuples == null || tuples.isEmpty()) return;
         try {
             var request = new ClientWriteRequest().deletes(tuples);
             openFgaClient.write(request).get();
             log.debug("Deleted {} tuples from OpenFGA", tuples.size());
         } catch (Exception e) {
+            String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
+            if (msg.contains("does not exist") || msg.contains("cannot delete a tuple which does not exist")) {
+                log.debug("Ignored missing tuple delete ({} tuple(s))", tuples.size());
+                return;
+            }
             log.error("OpenFGA deleteTuples failed for {} tuples", tuples.size(), e);
             throw new RuntimeException("Failed to delete tuples from OpenFGA", e);
         }
     }
+
+    /**
+     * Read all relationship tuples targeting a given OpenFGA object (e.g. "document:doc1" or "group:finance").
+     */
+    @SuppressWarnings("unchecked")
+    public List<OpenFgaTuple> readTuplesForObject(String object) {
+        if (storeId == null || storeId.isBlank()) {
+            return Collections.emptyList();
+        }
+        try {
+            List<OpenFgaTuple> result = new ArrayList<>();
+            String continuationToken = "";
+
+            do {
+                Map<String, Object> body = continuationToken.isBlank()
+                        ? Map.of("tuple_key", Map.of("object", object))
+                        : Map.of("tuple_key", Map.of("object", object), "continuation_token", continuationToken);
+
+                Map<String, Object> response = httpClient.post()
+                        .uri("/stores/{storeId}/read", storeId)
+                        .bodyValue(body)
+                        .retrieve()
+                        .bodyToMono(Map.class)
+                        .block();
+
+                if (response == null) break;
+                Object tuplesObj = response.get("tuples");
+                if (tuplesObj instanceof List<?> list) {
+                    for (Object item : list) {
+                        if (item instanceof Map<?, ?> entry) {
+                            Map<?, ?> key = (Map<?, ?>) entry.get("key");
+                            if (key != null) {
+                                result.add(new OpenFgaTuple(
+                                        String.valueOf(key.get("user")),
+                                        String.valueOf(key.get("relation")),
+                                        String.valueOf(key.get("object")),
+                                        entry.get("timestamp") != null ? String.valueOf(entry.get("timestamp")) : ""
+                                ));
+                            }
+                        }
+                    }
+                }
+                Object tokenObj = response.get("continuation_token");
+                continuationToken = tokenObj != null ? String.valueOf(tokenObj) : "";
+            } while (!continuationToken.isBlank());
+
+            return result;
+        } catch (Exception e) {
+            log.error("OpenFGA readTuplesForObject failed for object={}: {}", object, e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    /**
+     * Delete every relationship tuple referencing the given OpenFGA object.
+     */
+    public int deleteAllTuplesForObject(String object) {
+        List<OpenFgaTuple> existing = readTuplesForObject(object);
+        if (existing.isEmpty()) {
+            return 0;
+        }
+        List<ClientTupleKeyWithoutCondition> deletes = existing.stream()
+                .map(t -> new ClientTupleKeyWithoutCondition()
+                        .user(t.user())
+                        .relation(t.relation())
+                        ._object(t.object()))
+                .toList();
+        deleteTuples(deletes);
+        return deletes.size();
+    }
+
+    public record OpenFgaTuple(String user, String relation, String object, String timestamp) {}
 
     /**
      * Write a single relationship tuple.

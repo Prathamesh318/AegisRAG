@@ -52,12 +52,13 @@ public class PermissionController {
         Document document = documentRepository.findById(documentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Document", documentId));
 
-        // Build permission DTO
-        // In a full implementation, this would query OpenFGA's ReadTuples API
+        List<PermissionDTO.PermissionEntry> entries =
+                tupleManagerService.listObjectPermissions("document", documentId);
+
         PermissionDTO dto = PermissionDTO.builder()
                 .documentId(documentId)
                 .documentTitle(document.getTitle())
-                .permissions(List.of()) // TODO: populate from OpenFGA ReadTuples
+                .permissions(entries)
                 .build();
 
         return ResponseEntity.ok(dto);

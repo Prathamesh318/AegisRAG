@@ -1,13 +1,13 @@
 package com.rebac.gateway.service;
 
+import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 
 import org.springframework.stereotype.Service;
 
 import com.rebac.gateway.client.OpenFgaClientWrapper;
-import com.rebac.gateway.model.DocumentPermission;
-import com.rebac.gateway.repository.DocumentPermissionRepository;
+import com.rebac.gateway.dto.PermissionDTO;
 
 import dev.openfga.sdk.api.client.model.ClientTupleKey;
 import dev.openfga.sdk.api.client.model.ClientTupleKeyWithoutCondition;
@@ -45,10 +45,8 @@ public class TupleManagerService {
         // Write to OpenFGA
         openFgaClient.writeTuple(fgaSubject, relation, fgaObject);
 
-        // Invalidate cache if it's a user
-        if ("user".equals(subjectType)) {
-            authCacheService.invalidateUser(subjectId);
-        }
+        // Invalidate cache for affected user(s), group members, or folder subscribers
+        invalidateSubjectCache(subjectType, subjectId, objectType);
 
         // Audit
         auditService.logPermissionChange(subjectId, "GRANT", relation, fgaObject,
@@ -67,14 +65,92 @@ public class TupleManagerService {
 
         openFgaClient.deleteTuple(fgaSubject, relation, fgaObject);
 
-        if ("user".equals(subjectType)) {
-            authCacheService.invalidateUser(subjectId);
-        }
+        invalidateSubjectCache(subjectType, subjectId, objectType);
 
         auditService.logPermissionChange(subjectId, "REVOKE", relation, fgaObject,
                 "Tuple deleted: " + fgaSubject + "#" + relation + "@" + fgaObject);
 
         log.info("Relationship deleted: {}#{}@{}", fgaSubject, relation, fgaObject);
+    }
+
+    /**
+     * List all OpenFGA relationship tuples attached directly to an object.
+     */
+    public List<PermissionDTO.PermissionEntry> listObjectPermissions(String objectType, String objectId) {
+        String fgaObject = objectType + ":" + objectId;
+        return openFgaClient.readTuplesForObject(fgaObject).stream()
+                .map(t -> {
+                    String rawUser = t.user();
+                    String subjType = "user";
+                    String subjId = rawUser;
+                    if (rawUser.contains(":")) {
+                        int idx = rawUser.indexOf(':');
+                        subjType = rawUser.substring(0, idx);
+                        subjId = rawUser.substring(idx + 1);
+                        if (subjId.contains("#")) {
+                            subjId = subjId.substring(0, subjId.indexOf('#'));
+                        }
+                    }
+                    return PermissionDTO.PermissionEntry.builder()
+                            .subjectType(subjType)
+                            .subjectId(subjId)
+                            .relation(t.relation())
+                            .source("OPENFGA")
+                            .syncedAt(t.timestamp())
+                            .build();
+                })
+                .toList();
+    }
+
+    /**
+     * Delete every OpenFGA tuple referencing the given object (e.g. on document deletion).
+     */
+    public int deleteAllObjectRelationships(String objectType, String objectId) {
+        int deleted = openFgaClient.deleteAllTuplesForObject(objectType + ":" + objectId);
+        if (deleted > 0) {
+            authCacheService.invalidateAll();
+        }
+        return deleted;
+    }
+
+    /**
+     * Invalidate Redis auth caches for a user, all members of a group (including nested groups),
+     * or all users when folder hierarchy tuples change.
+     */
+    public void invalidateSubjectCache(String subjectType, String subjectId, String objectType) {
+        if ("folder".equalsIgnoreCase(objectType) || "folder".equalsIgnoreCase(subjectType)) {
+            authCacheService.invalidateAll();
+            return;
+        }
+        if ("user".equalsIgnoreCase(subjectType)) {
+            authCacheService.invalidateUser(subjectId);
+            return;
+        }
+        if ("group".equalsIgnoreCase(subjectType)) {
+            Set<String> members = new HashSet<>();
+            collectGroupMembers(subjectId, members, new HashSet<>());
+            if (!members.isEmpty()) {
+                authCacheService.invalidateUsers(members);
+            } else {
+                authCacheService.invalidateAll();
+            }
+        }
+    }
+
+    private void collectGroupMembers(String groupId, Set<String> outUsers, Set<String> visitedGroups) {
+        if (!visitedGroups.add(groupId)) return;
+        for (var tuple : openFgaClient.readTuplesForObject("group:" + groupId)) {
+            String subject = tuple.user();
+            if (subject.startsWith("user:")) {
+                outUsers.add(subject.substring("user:".length()));
+            } else if (subject.startsWith("group:")) {
+                String nested = subject.substring("group:".length());
+                if (nested.contains("#")) {
+                    nested = nested.substring(0, nested.indexOf('#'));
+                }
+                collectGroupMembers(nested, outUsers, visitedGroups);
+            }
+        }
     }
 
     /**

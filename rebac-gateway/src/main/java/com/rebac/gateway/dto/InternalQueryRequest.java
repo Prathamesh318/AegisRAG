@@ -1,5 +1,6 @@
 package com.rebac.gateway.dto;
 
+import java.util.List;
 import java.util.Set;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -26,6 +27,17 @@ public class InternalQueryRequest {
     private String sessionId;
 
     private InternalQueryOptions options;
+
+    @JsonProperty("conversation_history")
+    private List<HistoryTurn> conversationHistory;
+
+    @Getter @Setter
+    @NoArgsConstructor @AllArgsConstructor
+    @Builder
+    public static class HistoryTurn {
+        private String role;
+        private String content;
+    }
 
     @Getter @Setter
     @NoArgsConstructor @AllArgsConstructor

@@ -112,13 +112,9 @@ public class PermissionSyncService {
     }
 
     private void invalidateAffectedUsers(WebhookEvent event) {
-        Set<String> userIds = event.getSubjects().stream()
-                .filter(s -> "user".equals(s.getType()))
-                .map(WebhookEvent.Subject::getId)
-                .collect(Collectors.toSet());
-
-        if (!userIds.isEmpty()) {
-            authCacheService.invalidateUsers(userIds);
+        for (WebhookEvent.Subject subject : event.getSubjects()) {
+            tupleManagerService.invalidateSubjectCache(
+                    subject.getType(), subject.getId(), event.getResourceType());
         }
     }
 }

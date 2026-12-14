@@ -58,6 +58,20 @@ public class RagEngineClient {
     }
 
     /**
+     * Delete all indexed chunks for a document across Milvus, Elasticsearch, and Neo4j.
+     */
+    public void deleteDocument(String documentId) {
+        log.debug("Deleting indexed chunks in rag-engine for documentId={}", documentId);
+        webClient.delete()
+                .uri("/internal/documents/{documentId}", documentId)
+                .retrieve()
+                .toBodilessEntity()
+                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .doOnError(e -> log.error("Error deleting document in rag-engine: {}", e.getMessage()))
+                .block();
+    }
+
+    /**
      * Check if the rag-engine service is healthy.
      *
      * @return true if the service is reachable and healthy

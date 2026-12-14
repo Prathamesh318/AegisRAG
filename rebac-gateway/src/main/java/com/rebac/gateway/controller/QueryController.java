@@ -1,5 +1,7 @@
 package com.rebac.gateway.controller;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -71,13 +73,17 @@ public class QueryController {
                     .build());
         }
 
-        // 2. Forward to Python rag-engine with pre-authorized doc IDs
+        // 2. Load recent conversation history for multi-turn memory (if sessionId provided)
+        List<InternalQueryRequest.HistoryTurn> history = loadConversationHistory(request.getSessionId());
+
+        // 3. Forward to Python rag-engine with pre-authorized doc IDs
         InternalQueryRequest internalRequest = InternalQueryRequest.builder()
                 .userId(userId)
                 .query(request.getQuery())
                 .authorizedDocIds(authorizedIds)
                 .sessionId(request.getSessionId())
                 .options(InternalQueryRequest.InternalQueryOptions.from(request.getOptions()))
+                .conversationHistory(history)
                 .build();
 
         QueryResponse response = ragEngineClient.query(internalRequest);
@@ -131,6 +137,31 @@ public class QueryController {
         } catch (Exception e) {
             log.error("Failed to save query trace: {}", e.getMessage());
         }
+    }
+
+    private List<InternalQueryRequest.HistoryTurn> loadConversationHistory(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return List.of();
+        }
+        List<QueryTrace> traces = queryTraceRepository.findBySessionIdOrderByCreatedAtAsc(sessionId);
+        int start = Math.max(0, traces.size() - 5);
+        List<InternalQueryRequest.HistoryTurn> turns = new ArrayList<>();
+        for (int i = start; i < traces.size(); i++) {
+            QueryTrace t = traces.get(i);
+            if (t.getOriginalQuery() != null && !t.getOriginalQuery().isBlank()) {
+                turns.add(InternalQueryRequest.HistoryTurn.builder()
+                        .role("user")
+                        .content(t.getOriginalQuery())
+                        .build());
+            }
+            if (t.getLlmResponse() != null && !t.getLlmResponse().isBlank()) {
+                turns.add(InternalQueryRequest.HistoryTurn.builder()
+                        .role("assistant")
+                        .content(t.getLlmResponse())
+                        .build());
+            }
+        }
+        return turns;
     }
 
     private String truncate(String s, int maxLen) {

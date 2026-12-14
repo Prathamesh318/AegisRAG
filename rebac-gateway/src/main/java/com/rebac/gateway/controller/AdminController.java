@@ -12,13 +12,18 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import com.rebac.gateway.client.RagEngineClient;
 import com.rebac.gateway.config.RabbitConfig;
+import com.rebac.gateway.exception.ResourceNotFoundException;
 import com.rebac.gateway.model.Document;
+import com.rebac.gateway.repository.DocumentPermissionRepository;
 import com.rebac.gateway.repository.DocumentRepository;
 import com.rebac.gateway.service.AuditService;
+import com.rebac.gateway.service.TupleManagerService;
 
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
@@ -37,8 +42,11 @@ import lombok.extern.slf4j.Slf4j;
 public class AdminController {
 
     private final DocumentRepository documentRepository;
+    private final DocumentPermissionRepository documentPermissionRepository;
     private final RabbitTemplate rabbitTemplate;
     private final AuditService auditService;
+    private final RagEngineClient ragEngineClient;
+    private final TupleManagerService tupleManagerService;
 
     /**
      * Trigger document ingestion by publishing to the RabbitMQ queue.
@@ -162,6 +170,51 @@ public class AdminController {
                         "chunkCount", String.valueOf(doc.getChunkCount())
                 )))
                 .orElse(ResponseEntity.notFound().build());
+    }
+
+    /**
+     * Delete a document and purge its vectors, lexical chunks, graph nodes,
+     * OpenFGA relationship tuples, and PostgreSQL metadata (Admin only).
+     */
+    @DeleteMapping("/documents/{documentId}")
+    @Transactional
+    @Operation(summary = "Delete a document from all retrieval stores, OpenFGA, and PostgreSQL (Admin only)")
+    public ResponseEntity<Map<String, Object>> deleteDocument(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable String documentId) {
+
+        Document doc = documentRepository.findById(documentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Document", documentId));
+
+        // 1. Purge chunks from Milvus, Elasticsearch, and Neo4j
+        try {
+            ragEngineClient.deleteDocument(documentId);
+        } catch (Exception e) {
+            log.warn("rag-engine purge warning for documentId={}: {}", documentId, e.getMessage());
+        }
+
+        // 2. Delete OpenFGA tuples & clear affected caches
+        int tuplesDeleted = tupleManagerService.deleteAllObjectRelationships("document", documentId);
+
+        // 3. Delete PostgreSQL permission records & document row
+        documentPermissionRepository.deleteByDocumentId(documentId);
+        documentRepository.delete(doc);
+
+        auditService.logAdminAction(
+                jwt.getSubject(),
+                "document",
+                documentId,
+                "delete_document",
+                "Purged document '" + doc.getTitle() + "' and " + tuplesDeleted + " OpenFGA tuple(s)");
+
+        log.info("Document deleted by {}: documentId={}, tuplesDeleted={}",
+                jwt.getSubject(), documentId, tuplesDeleted);
+
+        return ResponseEntity.ok(Map.of(
+                "documentId", documentId,
+                "status", "DELETED",
+                "tuplesDeleted", tuplesDeleted
+        ));
     }
 
     // ═══════════════════════════════════════════════════════════
