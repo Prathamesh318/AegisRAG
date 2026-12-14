@@ -82,18 +82,25 @@ async def generate_response(
     context_chunks: list[dict[str, Any]],
     max_tokens: int = 2048,
     temperature: float = 0.1,
+    conversation_history: Optional[list[dict[str, str]]] = None,
 ) -> dict[str, Any]:
     """
-    Generate an LLM response with provided context chunks.
+    Generate an LLM response with provided context chunks and optional prior conversation turns.
     """
     settings = get_settings()
     client = get_openai_client()
     context_text = build_context(context_chunks)
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {user_query}"},
-    ]
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    if conversation_history:
+        for turn in conversation_history[-10:]:
+            role = turn.get("role")
+            content = (turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+    messages.append(
+        {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {user_query}"}
+    )
 
     if not settings.openai_api_key or settings.openai_api_key.startswith("sk-your-"):
         return _extractive_fallback(user_query, context_chunks, "OPENAI_API_KEY not configured")
