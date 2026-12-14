@@ -38,6 +38,11 @@ class QueryOptions(BaseModel):
     stream: bool = False
 
 
+class HistoryTurn(BaseModel):
+    role: str
+    content: str
+
+
 class InternalQueryRequest(BaseModel):
     """Request from Spring Boot gateway with pre-authorized document IDs."""
     user_id: str
@@ -45,6 +50,7 @@ class InternalQueryRequest(BaseModel):
     authorized_doc_ids: set[str] = Field(default_factory=set)
     session_id: Optional[str] = None
     options: Optional[QueryOptions] = None
+    conversation_history: list[HistoryTurn] = Field(default_factory=list)
 
 
 class Citation(BaseModel):
@@ -137,10 +143,15 @@ async def handle_internal_query(request: InternalQueryRequest):
         )
 
     # 3. LLM generation + Output guardrails
+    history_payload = [
+        {"role": t.role, "content": t.content}
+        for t in request.conversation_history
+    ]
     llm_out = await generate_response(
         system_prompt=SYSTEM_PROMPT,
         user_query=guard_in["sanitized_query"],
         context_chunks=chunks,
+        conversation_history=history_payload,
     )
     guard_out = await check_output_guardrails(llm_out["response"], chunks)
 

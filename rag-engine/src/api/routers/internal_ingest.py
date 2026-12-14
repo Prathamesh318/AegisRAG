@@ -12,6 +12,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from src.db import elasticsearch_client, milvus_client, neo4j_client
 from src.ingestion.pipeline import ingest_document
 
 logger = logging.getLogger(__name__)
@@ -78,3 +79,22 @@ async def handle_internal_ingest(request: IngestionRequest):
         message=f"Indexed {chunk_count} chunk(s) into Milvus, Elasticsearch, and Neo4j.",
         chunk_count=chunk_count,
     )
+
+
+@router.delete("/documents/{document_id}")
+async def delete_document_chunks(document_id: str):
+    """Purge all chunks and graph data for a document across Milvus, Elasticsearch, and Neo4j."""
+    results = {}
+    for store_name, fn in (
+        ("milvus", lambda: milvus_client.delete_by_document_id(document_id)),
+        ("elasticsearch", lambda: elasticsearch_client.delete_by_document_id(document_id)),
+        ("neo4j", lambda: neo4j_client.delete_by_document_id(document_id)),
+    ):
+        try:
+            await fn()
+            results[store_name] = "deleted"
+        except Exception as exc:
+            logger.warning("Delete skipped/failed in %s for %s: %s", store_name, document_id, exc)
+            results[store_name] = f"skipped: {exc}"
+
+    return {"document_id": document_id, "status": "deleted", "stores": results}
