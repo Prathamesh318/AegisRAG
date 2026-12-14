@@ -76,6 +76,9 @@ app:
     ttl-seconds: ${AUTH_CACHE_TTL:300}
     key-prefix: "auth:v1:"
 
+  webhook:
+    secret: ${WEBHOOK_SECRET:}
+
 # ── Swagger / SpringDoc ──
 springdoc:
   swagger-ui:
