@@ -3,6 +3,9 @@ package com.rebac.gateway.client;
 import java.time.Duration;
 
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.MediaType;
+import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
 
@@ -11,6 +14,7 @@ import com.rebac.gateway.dto.QueryResponse;
 
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Flux;
 
 /**
  * HTTP client for communicating with the Python rag-engine service.
@@ -55,6 +59,23 @@ public class RagEngineClient {
                 .timeout(Duration.ofSeconds(timeoutSeconds))
                 .doOnError(e -> log.error("Error calling rag-engine: {}", e.getMessage()))
                 .block();
+    }
+
+    /**
+     * Stream a pre-authorized query via SSE from the Python rag-engine.
+     */
+    public Flux<ServerSentEvent<String>> streamQuery(InternalQueryRequest request) {
+        log.debug("Streaming query from rag-engine for user: {}", request.getUserId());
+
+        return webClient.post()
+                .uri("/internal/query/stream")
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .bodyValue(request)
+                .retrieve()
+                .bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {})
+                .timeout(Duration.ofSeconds(Math.max(timeoutSeconds, 90)))
+                .doOnError(e -> log.error("Error streaming from rag-engine: {}", e.getMessage()));
     }
 
     /**

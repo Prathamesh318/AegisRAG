@@ -1,9 +1,15 @@
 package com.rebac.gateway.controller;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
@@ -16,12 +22,24 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rebac.gateway.client.OpenFgaClientWrapper;
 import com.rebac.gateway.client.RagEngineClient;
 import com.rebac.gateway.config.RabbitConfig;
+import com.rebac.gateway.dto.PermissionDTO;
 import com.rebac.gateway.exception.ResourceNotFoundException;
+import com.rebac.gateway.model.AuditEvent;
 import com.rebac.gateway.model.Document;
+import com.rebac.gateway.model.Group;
+import com.rebac.gateway.model.QueryTrace;
+import com.rebac.gateway.model.UserGroupMembership;
+import com.rebac.gateway.repository.AuditEventRepository;
 import com.rebac.gateway.repository.DocumentPermissionRepository;
 import com.rebac.gateway.repository.DocumentRepository;
+import com.rebac.gateway.repository.GroupRepository;
+import com.rebac.gateway.repository.QueryTraceRepository;
+import com.rebac.gateway.repository.UserRepository;
 import com.rebac.gateway.service.AuditService;
 import com.rebac.gateway.service.TupleManagerService;
 
@@ -32,8 +50,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Admin endpoints for managing data sources, triggering ingestion,
- * and running evaluation.
+ * Admin endpoints for ingestion, document purge, audit trail,
+ * OpenFGA access explanation, group management, and analytics.
  */
 @RestController
 @RequestMapping("/api/v1/admin")
@@ -41,17 +59,22 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class AdminController {
 
+    private static final List<String> DEFAULT_GROUPS =
+            List.of("engineering", "finance", "exec", "leadership", "hr");
+
     private final DocumentRepository documentRepository;
     private final DocumentPermissionRepository documentPermissionRepository;
+    private final AuditEventRepository auditEventRepository;
+    private final GroupRepository groupRepository;
+    private final UserRepository userRepository;
+    private final QueryTraceRepository queryTraceRepository;
+    private final OpenFgaClientWrapper openFgaClient;
     private final RabbitTemplate rabbitTemplate;
     private final AuditService auditService;
     private final RagEngineClient ragEngineClient;
     private final TupleManagerService tupleManagerService;
+    private final ObjectMapper objectMapper;
 
-    /**
-     * Trigger document ingestion by publishing to the RabbitMQ queue.
-     * Supports optional inline `content` so JSON callers can index text directly.
-     */
     @PostMapping("/ingest")
     @Operation(summary = "Ingest a document via JSON metadata and optional inline text content (Admin only)")
     public ResponseEntity<Map<String, String>> triggerIngestion(
@@ -91,9 +114,7 @@ public class AdminController {
         );
 
         auditService.logIngestionEvent(userId, documentId, "ingest_triggered", "PENDING");
-
-        log.info("Ingestion triggered by {}: documentId={}, title={}",
-                userId, documentId, request.title());
+        log.info("Ingestion triggered by {}: documentId={}, title={}", userId, documentId, request.title());
 
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
                 "documentId", documentId,
@@ -102,10 +123,6 @@ public class AdminController {
         ));
     }
 
-    /**
-     * Upload a document file (.txt, .md, .pdf, .docx, .json, .csv) via multipart form
-     * (usable directly in Swagger UI) and queue it for async indexing.
-     */
     @PostMapping(value = "/documents/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Operation(summary = "Upload a file (.txt, .md, .pdf, .docx) directly from Swagger UI (Admin only)")
     public ResponseEntity<Map<String, String>> uploadDocument(
@@ -155,13 +172,8 @@ public class AdminController {
         ));
     }
 
-    /**
-     * Get ingestion status for a document.
-     */
     @GetMapping("/documents/{documentId}/status")
-    public ResponseEntity<Map<String, String>> getIngestionStatus(
-            @PathVariable String documentId) {
-
+    public ResponseEntity<Map<String, String>> getIngestionStatus(@PathVariable String documentId) {
         return documentRepository.findById(documentId)
                 .map(doc -> ResponseEntity.ok(Map.of(
                         "documentId", doc.getDocumentId(),
@@ -172,10 +184,6 @@ public class AdminController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    /**
-     * Delete a document and purge its vectors, lexical chunks, graph nodes,
-     * OpenFGA relationship tuples, and PostgreSQL metadata (Admin only).
-     */
     @DeleteMapping("/documents/{documentId}")
     @Transactional
     @Operation(summary = "Delete a document from all retrieval stores, OpenFGA, and PostgreSQL (Admin only)")
@@ -186,17 +194,13 @@ public class AdminController {
         Document doc = documentRepository.findById(documentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Document", documentId));
 
-        // 1. Purge chunks from Milvus, Elasticsearch, and Neo4j
         try {
             ragEngineClient.deleteDocument(documentId);
         } catch (Exception e) {
             log.warn("rag-engine purge warning for documentId={}: {}", documentId, e.getMessage());
         }
 
-        // 2. Delete OpenFGA tuples & clear affected caches
         int tuplesDeleted = tupleManagerService.deleteAllObjectRelationships("document", documentId);
-
-        // 3. Delete PostgreSQL permission records & document row
         documentPermissionRepository.deleteByDocumentId(documentId);
         documentRepository.delete(doc);
 
@@ -218,6 +222,284 @@ public class AdminController {
     }
 
     // ═══════════════════════════════════════════════════════════
+    // AUDIT TRAIL
+    // ═══════════════════════════════════════════════════════════
+
+    @GetMapping("/audit")
+    @Operation(summary = "Query compliance audit events with optional filters (Admin only)")
+    public ResponseEntity<List<Map<String, Object>>> listAuditEvents(
+            @RequestParam(required = false) String eventType,
+            @RequestParam(required = false) String actorId,
+            @RequestParam(required = false) String decision,
+            @RequestParam(defaultValue = "100") int limit) {
+
+        int cappedLimit = Math.max(1, Math.min(limit, 200));
+        List<AuditEvent> events = auditEventRepository.findTop200ByOrderByTimestampDesc().stream()
+                .filter(e -> eventType == null || eventType.isBlank()
+                        || e.getEventType().name().equalsIgnoreCase(eventType.trim()))
+                .filter(e -> actorId == null || actorId.isBlank()
+                        || (e.getActorId() != null && e.getActorId().toLowerCase().contains(actorId.trim().toLowerCase())))
+                .filter(e -> decision == null || decision.isBlank()
+                        || (e.getDecision() != null && e.getDecision().name().equalsIgnoreCase(decision.trim())))
+                .limit(cappedLimit)
+                .toList();
+
+        List<Map<String, Object>> payload = new ArrayList<>();
+        for (AuditEvent e : events) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("eventId", e.getEventId());
+            row.put("eventType", e.getEventType().name());
+            row.put("actorId", e.getActorId());
+            row.put("actorType", e.getActorType().name());
+            row.put("resourceType", e.getResourceType());
+            row.put("resourceId", e.getResourceId());
+            row.put("action", e.getAction());
+            row.put("decision", e.getDecision() != null ? e.getDecision().name() : null);
+            row.put("reason", e.getReason());
+            row.put("context", e.getContext());
+            row.put("timestamp", e.getTimestamp() != null ? e.getTimestamp().toString() : null);
+            payload.add(row);
+        }
+        return ResponseEntity.ok(payload);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // EXPLAIN ACCESS (OPENFGA EXPAND + CHECK)
+    // ═══════════════════════════════════════════════════════════
+
+    @GetMapping("/documents/{documentId}/explain")
+    @Operation(summary = "Inspect OpenFGA Expand authorization tree and explain a user's effective access")
+    public ResponseEntity<Map<String, Object>> explainDocumentAccess(
+            @PathVariable String documentId,
+            @RequestParam(required = false) String userId) {
+
+        Document doc = documentRepository.findById(documentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Document", documentId));
+
+        String fgaObj = "document:" + documentId;
+        Map<String, Object> expandTree = openFgaClient.expand("can_view", fgaObj);
+        List<PermissionDTO.PermissionEntry> directTuples =
+                tupleManagerService.listObjectPermissions("document", documentId);
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("documentId", documentId);
+        result.put("documentTitle", doc.getTitle());
+        result.put("expandTree", expandTree);
+        result.put("directTuples", directTuples);
+
+        if (userId != null && !userId.isBlank()) {
+            String fgaUser = "user:" + userId.trim();
+            boolean canView = openFgaClient.check(fgaUser, "can_view", fgaObj);
+            boolean canEdit = openFgaClient.check(fgaUser, "can_edit", fgaObj);
+            boolean isOwner = openFgaClient.check(fgaUser, "owner", fgaObj);
+            boolean isBlocked = openFgaClient.check(fgaUser, "blocked", fgaObj);
+
+            List<String> userGroups = new ArrayList<>();
+            for (String g : collectKnownGroupIds()) {
+                if (openFgaClient.check(fgaUser, "member", "group:" + g)) {
+                    userGroups.add(g);
+                }
+            }
+
+            result.put("userEvaluation", Map.of(
+                    "userId", userId.trim(),
+                    "canView", canView,
+                    "canEdit", canEdit,
+                    "owner", isOwner,
+                    "blocked", isBlocked,
+                    "memberOfGroups", userGroups
+            ));
+        }
+
+        return ResponseEntity.ok(result);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // GROUP MANAGEMENT
+    // ═══════════════════════════════════════════════════════════
+
+    @GetMapping("/groups")
+    @Operation(summary = "List groups and their live OpenFGA memberships (Admin only)")
+    public ResponseEntity<List<Map<String, Object>>> listGroups() {
+        Map<String, Group> dbGroups = new HashMap<>();
+        for (Group g : groupRepository.findAll()) {
+            dbGroups.put(g.getGroupId(), g);
+        }
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (String groupId : collectKnownGroupIds()) {
+            Group dbGroup = dbGroups.get(groupId);
+            List<PermissionDTO.PermissionEntry> members =
+                    tupleManagerService.listObjectPermissions("group", groupId);
+
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("groupId", groupId);
+            row.put("name", dbGroup != null ? dbGroup.getName() : groupId);
+            row.put("groupType", dbGroup != null && dbGroup.getGroupType() != null
+                    ? dbGroup.getGroupType().name() : "TEAM");
+            row.put("description", dbGroup != null ? dbGroup.getDescription() : null);
+            row.put("members", members);
+            result.add(row);
+        }
+        return ResponseEntity.ok(result);
+    }
+
+    @PostMapping("/groups/{groupId}/members")
+    @Transactional
+    @Operation(summary = "Add a user or nested group member to a group in OpenFGA (Admin only)")
+    public ResponseEntity<Map<String, Object>> addGroupMember(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable String groupId,
+            @RequestBody GroupMemberRequest request) {
+
+        String subjectType = (request.memberType() != null && !request.memberType().isBlank())
+                ? request.memberType().trim() : "user";
+        String relation = (request.relation() != null && !request.relation().isBlank())
+                ? request.relation().trim() : "member";
+        String subjectId = request.memberId().trim();
+
+        tupleManagerService.writeRelationship(subjectType, subjectId, relation, "group", groupId);
+
+        if ("user".equalsIgnoreCase(subjectType)) {
+            groupRepository.findById(groupId).ifPresent(group ->
+                    userRepository.findById(subjectId).ifPresent(user -> {
+                        boolean exists = group.getMembers().stream()
+                                .anyMatch(m -> m.getUser().getUserId().equals(subjectId));
+                        if (!exists) {
+                            group.getMembers().add(UserGroupMembership.builder()
+                                    .group(group)
+                                    .user(user)
+                                    .role(UserGroupMembership.MembershipRole.MEMBER)
+                                    .build());
+                            groupRepository.save(group);
+                        }
+                    }));
+        }
+
+        auditService.logAdminAction(jwt.getSubject(), "group", groupId, "add_member",
+                subjectType + ":" + subjectId + "#" + relation);
+
+        return ResponseEntity.ok(Map.of(
+                "groupId", groupId,
+                "memberType", subjectType,
+                "memberId", subjectId,
+                "relation", relation,
+                "status", "ADDED"
+        ));
+    }
+
+    @DeleteMapping("/groups/{groupId}/members/{memberId}")
+    @Transactional
+    @Operation(summary = "Remove a user or nested group member from a group in OpenFGA (Admin only)")
+    public ResponseEntity<Map<String, Object>> removeGroupMember(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable String groupId,
+            @PathVariable String memberId,
+            @RequestParam(defaultValue = "user") String memberType,
+            @RequestParam(defaultValue = "member") String relation) {
+
+        tupleManagerService.deleteRelationship(memberType, memberId, relation, "group", groupId);
+
+        if ("user".equalsIgnoreCase(memberType)) {
+            groupRepository.findById(groupId).ifPresent(group -> {
+                group.getMembers().removeIf(m -> m.getUser().getUserId().equals(memberId));
+                groupRepository.save(group);
+            });
+        }
+
+        auditService.logAdminAction(jwt.getSubject(), "group", groupId, "remove_member",
+                memberType + ":" + memberId + "#" + relation);
+
+        return ResponseEntity.ok(Map.of(
+                "groupId", groupId,
+                "memberType", memberType,
+                "memberId", memberId,
+                "status", "REMOVED"
+        ));
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // ANALYTICS SUMMARY
+    // ═══════════════════════════════════════════════════════════
+
+    @GetMapping("/analytics")
+    @Operation(summary = "Get aggregated document, latency, groundedness, and feedback analytics")
+    public ResponseEntity<Map<String, Object>> getAnalytics() {
+        List<Document> docs = documentRepository.findAll();
+        long indexedDocs = docs.stream()
+                .filter(d -> d.getIngestionStatus() == Document.IngestionStatus.INDEXED)
+                .count();
+        long pendingDocs = docs.stream()
+                .filter(d -> d.getIngestionStatus() == Document.IngestionStatus.PENDING
+                        || d.getIngestionStatus() == Document.IngestionStatus.PROCESSING)
+                .count();
+        int totalChunks = docs.stream()
+                .mapToInt(d -> d.getChunkCount() != null ? d.getChunkCount() : 0)
+                .sum();
+
+        List<QueryTrace> traces = queryTraceRepository.findAll();
+        List<Double> latencies = traces.stream()
+                .map(QueryTrace::getLatencyMs)
+                .filter(l -> l != null && l >= 0)
+                .sorted(Comparator.naturalOrder())
+                .toList();
+
+        double avgLatency = latencies.isEmpty()
+                ? 0.0
+                : latencies.stream().mapToDouble(Double::doubleValue).average().orElse(0.0);
+        double p95Latency = latencies.isEmpty()
+                ? 0.0
+                : latencies.get(Math.min(latencies.size() - 1, (int) Math.floor(0.95 * (latencies.size() - 1))));
+
+        List<Double> groundednessScores = new ArrayList<>();
+        long positiveFeedback = 0;
+        long negativeFeedback = 0;
+
+        for (QueryTrace trace : traces) {
+            if (trace.getEvalScores() == null || trace.getEvalScores().isBlank()) continue;
+            try {
+                Map<String, Object> eval = objectMapper.readValue(trace.getEvalScores(), new TypeReference<>() {});
+                if (eval.get("groundedness_score") instanceof Number n) {
+                    groundednessScores.add(n.doubleValue());
+                }
+                if (eval.get("user_rating") instanceof Number rating) {
+                    if (rating.intValue() > 0) positiveFeedback++;
+                    else if (rating.intValue() < 0) negativeFeedback++;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        double avgGroundedness = groundednessScores.isEmpty()
+                ? 0.0
+                : groundednessScores.stream().mapToDouble(Double::doubleValue).average().orElse(0.0);
+
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("totalDocuments", docs.size());
+        summary.put("indexedDocuments", indexedDocs);
+        summary.put("pendingDocuments", pendingDocs);
+        summary.put("totalChunks", totalChunks);
+        summary.put("totalQueries", traces.size());
+        summary.put("avgLatencyMs", Math.round(avgLatency * 100.0) / 100.0);
+        summary.put("p95LatencyMs", Math.round(p95Latency * 100.0) / 100.0);
+        summary.put("avgGroundedness", Math.round(avgGroundedness * 1000.0) / 1000.0);
+        summary.put("positiveFeedback", positiveFeedback);
+        summary.put("negativeFeedback", negativeFeedback);
+        summary.put("totalAuditEvents", auditEventRepository.count());
+        return ResponseEntity.ok(summary);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // HELPERS & RECORDS
+    // ═══════════════════════════════════════════════════════════
+
+    private Set<String> collectKnownGroupIds() {
+        Set<String> ids = new LinkedHashSet<>(DEFAULT_GROUPS);
+        for (Group g : groupRepository.findAll()) {
+            ids.add(g.getGroupId());
+        }
+        return ids;
+    }
 
     public record IngestRequest(
             @NotBlank String title,
@@ -225,5 +507,11 @@ public class AdminController {
             String mimeType,
             String sourceId,
             String content
+    ) {}
+
+    public record GroupMemberRequest(
+            @NotBlank String memberId,
+            String memberType,
+            String relation
     ) {}
 }

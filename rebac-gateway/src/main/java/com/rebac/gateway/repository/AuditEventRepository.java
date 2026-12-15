@@ -12,6 +12,7 @@ import com.rebac.gateway.model.AuditEvent;
  */
 @Repository
 public interface AuditEventRepository extends JpaRepository<AuditEvent, String> {
+    List<AuditEvent> findTop200ByOrderByTimestampDesc();
     List<AuditEvent> findByActorIdOrderByTimestampDesc(String actorId);
     List<AuditEvent> findByEventTypeOrderByTimestampDesc(AuditEvent.EventType eventType);
     List<AuditEvent> findByResourceTypeAndResourceIdOrderByTimestampDesc(

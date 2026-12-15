@@ -1,6 +1,7 @@
 package com.rebac.gateway.dto;
 
 import java.util.List;
+import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
 import lombok.*;
@@ -28,6 +29,12 @@ public class QueryResponse {
 
     @JsonAlias("session_id")
     private String sessionId;
+
+    @JsonAlias("eval_scores")
+    private Map<String, Object> evalScores;
+
+    @JsonAlias("guardrail_issues")
+    private List<String> guardrailIssues;
 
     @Getter @Setter
     @NoArgsConstructor @AllArgsConstructor

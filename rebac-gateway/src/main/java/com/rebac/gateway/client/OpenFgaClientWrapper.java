@@ -16,6 +16,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.openfga.sdk.api.client.OpenFgaClient;
 import dev.openfga.sdk.api.client.model.*;
 import dev.openfga.sdk.api.model.*;
+import dev.openfga.sdk.errors.ApiException;
 
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
@@ -205,8 +206,7 @@ public class OpenFgaClientWrapper {
             openFgaClient.write(request).get();
             log.debug("Wrote {} tuples to OpenFGA", tuples.size());
         } catch (Exception e) {
-            String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
-            if (msg.contains("already exists")) {
+            if (isFgaErrorMatching(e, "already exists")) {
                 log.debug("Ignored duplicate tuple write ({} tuple(s))", tuples.size());
                 return;
             }
@@ -227,13 +227,57 @@ public class OpenFgaClientWrapper {
             openFgaClient.write(request).get();
             log.debug("Deleted {} tuples from OpenFGA", tuples.size());
         } catch (Exception e) {
-            String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
-            if (msg.contains("does not exist") || msg.contains("cannot delete a tuple which does not exist")) {
+            if (isFgaErrorMatching(e, "does not exist", "cannot delete a tuple which does not exist")) {
                 log.debug("Ignored missing tuple delete ({} tuple(s))", tuples.size());
                 return;
             }
             log.error("OpenFGA deleteTuples failed for {} tuples", tuples.size(), e);
             throw new RuntimeException("Failed to delete tuples from OpenFGA", e);
+        }
+    }
+
+    private boolean isFgaErrorMatching(Throwable root, String... patterns) {
+        Throwable cur = root;
+        while (cur != null) {
+            String msg = cur.getMessage() != null ? cur.getMessage().toLowerCase() : "";
+            String body = (cur instanceof ApiException apiEx && apiEx.getResponseData() != null)
+                    ? apiEx.getResponseData().toLowerCase()
+                    : "";
+            for (String pattern : patterns) {
+                if (msg.contains(pattern) || body.contains(pattern)) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * Call OpenFGA's Expand API to inspect how a relation is derived for an object.
+     */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> expand(String relation, String object) {
+        if (storeId == null || storeId.isBlank()) {
+            return Collections.emptyMap();
+        }
+        try {
+            Map<String, Object> body = Map.of(
+                    "tuple_key", Map.of("relation", relation, "object", object)
+            );
+            Map<String, Object> response = httpClient.post()
+                    .uri("/stores/{storeId}/expand", storeId)
+                    .bodyValue(body)
+                    .retrieve()
+                    .bodyToMono(Map.class)
+                    .block();
+            if (response != null && response.get("tree") instanceof Map<?, ?> tree) {
+                return (Map<String, Object>) tree;
+            }
+            return Collections.emptyMap();
+        } catch (Exception e) {
+            log.error("OpenFGA expand failed: relation={}, object={}: {}", relation, object, e.getMessage());
+            return Collections.emptyMap();
         }
     }
 
