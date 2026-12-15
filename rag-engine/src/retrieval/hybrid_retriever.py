@@ -3,12 +3,14 @@ Hybrid Retriever — Combines vector, lexical, and graph search results
 using Reciprocal Rank Fusion (RRF) and optional re-ranking.
 """
 
+import asyncio
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from src.db.milvus_client import vector_search
 from src.db.elasticsearch_client import lexical_search
 from src.db.neo4j_client import graph_search
+from src.retrieval.reranker import rerank_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -44,36 +46,30 @@ async def hybrid_search(
     use_lexical = strategy in ("auto", "lexical", "hybrid")
     use_graph = strategy in ("auto", "graph", "hybrid")
 
-    # ── Run searches in parallel (Phase 4 will use asyncio.gather) ──
+    # ── Run enabled retrievers concurrently ──
+    tasks: list[tuple[str, Any]] = []
     if use_vector:
-        try:
-            vector_results = await vector_search(query_embedding, authorized_doc_ids, top_k=20)
-            results_by_source["vector"] = vector_results
-        except Exception as e:
-            logger.warning(f"Vector search failed: {e}")
-            results_by_source["vector"] = []
-
+        tasks.append(("vector", vector_search(query_embedding, authorized_doc_ids, top_k=20)))
     if use_lexical:
-        try:
-            lexical_results = await lexical_search(query, authorized_doc_ids, top_k=20)
-            results_by_source["lexical"] = lexical_results
-        except Exception as e:
-            logger.warning(f"Lexical search failed: {e}")
-            results_by_source["lexical"] = []
-
+        tasks.append(("lexical", lexical_search(query, authorized_doc_ids, top_k=20)))
     if use_graph:
-        try:
-            graph_results = await graph_search(query, authorized_doc_ids, top_k=10)
-            results_by_source["graph"] = graph_results
-        except Exception as e:
-            logger.warning(f"Graph search failed: {e}")
-            results_by_source["graph"] = []
+        tasks.append(("graph", graph_search(query, authorized_doc_ids, top_k=10)))
 
-    # ── Merge with RRF ──
+    if tasks:
+        gathered = await asyncio.gather(*(coro for _, coro in tasks), return_exceptions=True)
+        for (source_name, _), outcome in zip(tasks, gathered):
+            if isinstance(outcome, Exception):
+                logger.warning("%s search failed: %s", source_name.capitalize(), outcome)
+                results_by_source[source_name] = []
+            else:
+                results_by_source[source_name] = outcome or []
+
+    # ── Merge with RRF & Re-Rank ──
     merged = reciprocal_rank_fusion(results_by_source)
+    reranked = await rerank_chunks(query, merged, top_n=max(max_sources * 3, 12))
 
     # ── Limit by max_sources (unique documents) ──
-    final = limit_by_sources(merged, max_sources)
+    final = limit_by_sources(reranked, max_sources)
 
     logger.info(
         f"Hybrid search: strategy={strategy}, "

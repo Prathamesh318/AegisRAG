@@ -6,11 +6,12 @@ LLM providers (OpenAI, OpenRouter, Azure OpenAI, etc.) with graceful
 fallback when API quotas/limits are reached.
 """
 
+import asyncio
 import hashlib
 import logging
 import math
 import re
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
 import openai
 
@@ -76,6 +77,27 @@ def _extractive_fallback(user_query: str, context_chunks: list[dict[str, Any]], 
     }
 
 
+def _build_chat_messages(
+    system_prompt: str,
+    user_query: str,
+    context_chunks: list[dict[str, Any]],
+    conversation_history: Optional[list[dict[str, str]]] = None,
+) -> list[dict[str, str]]:
+    """Build chat completion messages with system prompt, recent history, and grounded context."""
+    context_text = build_context(context_chunks)
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    if conversation_history:
+        for turn in conversation_history[-10:]:
+            role = turn.get("role")
+            content = (turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+    messages.append(
+        {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {user_query}"}
+    )
+    return messages
+
+
 async def generate_response(
     system_prompt: str,
     user_query: str,
@@ -89,18 +111,7 @@ async def generate_response(
     """
     settings = get_settings()
     client = get_openai_client()
-    context_text = build_context(context_chunks)
-
-    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-    if conversation_history:
-        for turn in conversation_history[-10:]:
-            role = turn.get("role")
-            content = (turn.get("content") or "").strip()
-            if role in ("user", "assistant") and content:
-                messages.append({"role": role, "content": content})
-    messages.append(
-        {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {user_query}"}
-    )
+    messages = _build_chat_messages(system_prompt, user_query, context_chunks, conversation_history)
 
     if not settings.openai_api_key or settings.openai_api_key.startswith("sk-your-"):
         return _extractive_fallback(user_query, context_chunks, "OPENAI_API_KEY not configured")
@@ -144,6 +155,58 @@ async def generate_response(
     except Exception as e:
         logger.warning(f"LLM generation failed, using extractive fallback: {e}")
         return _extractive_fallback(user_query, context_chunks, str(e)[:180])
+
+
+async def generate_response_stream(
+    system_prompt: str,
+    user_query: str,
+    context_chunks: list[dict[str, Any]],
+    max_tokens: int = 2048,
+    temperature: float = 0.1,
+    conversation_history: Optional[list[dict[str, str]]] = None,
+) -> AsyncIterator[str]:
+    """
+    Stream LLM response tokens incrementally, falling back to word-chunked
+    extractive mode if the provider is unavailable or errors before producing tokens.
+    """
+    settings = get_settings()
+    messages = _build_chat_messages(system_prompt, user_query, context_chunks, conversation_history)
+
+    if not settings.openai_api_key or settings.openai_api_key.startswith("sk-your-"):
+        fallback = _extractive_fallback(user_query, context_chunks, "OPENAI_API_KEY not configured")["response"]
+        for part in re.findall(r"\S+\s*", fallback):
+            yield part
+            await asyncio.sleep(0.01)
+        return
+
+    emitted = False
+    try:
+        client = get_openai_client()
+        stream = await client.chat.completions.create(
+            model=settings.openai_model,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=True,
+        )
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            token = getattr(delta, "content", None) or getattr(delta, "reasoning", None)
+            if token:
+                emitted = True
+                yield token
+        if not emitted:
+            fallback = _extractive_fallback(user_query, context_chunks, "empty LLM stream")["response"]
+            yield fallback
+    except Exception as e:
+        logger.warning(f"LLM streaming failed, falling back: {e}")
+        if not emitted:
+            fallback = _extractive_fallback(user_query, context_chunks, str(e)[:180])["response"]
+            for part in re.findall(r"\S+\s*", fallback):
+                yield part
+                await asyncio.sleep(0.01)
 
 
 async def generate_embedding(text: str) -> list[float]:
