@@ -1,6 +1,8 @@
 package com.rebac.gateway.client;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.Map;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
@@ -76,6 +78,24 @@ public class RagEngineClient {
                 .bodyToFlux(new ParameterizedTypeReference<ServerSentEvent<String>>() {})
                 .timeout(Duration.ofSeconds(Math.max(timeoutSeconds, 90)))
                 .doOnError(e -> log.error("Error streaming from rag-engine: {}", e.getMessage()));
+    }
+
+    /**
+     * Fetch ordered document chunks from Elasticsearch (for document preview fallback).
+     */
+    public Map<String, Object> getDocumentChunks(String documentId) {
+        try {
+            Map<String, Object> res = webClient.get()
+                    .uri("/internal/documents/{documentId}/chunks", documentId)
+                    .retrieve()
+                    .bodyToMono(new ParameterizedTypeReference<Map<String, Object>>() {})
+                    .timeout(Duration.ofSeconds(15))
+                    .block();
+            return res != null ? res : Collections.emptyMap();
+        } catch (Exception e) {
+            log.warn("Failed to fetch chunks for documentId={}: {}", documentId, e.getMessage());
+            return Collections.emptyMap();
+        }
     }
 
     /**
