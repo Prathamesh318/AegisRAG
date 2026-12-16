@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     # ── Spring Boot Gateway (callback) ──
     gateway_base_url: str = "http://localhost:8080"
 
+    # ── MinIO Object Storage ──
+    minio_endpoint: str = "http://milvus-minio:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin"
+    minio_bucket: str = "rag-documents"
+
     # ── Observability ──
     otlp_endpoint: str = "http://localhost:4317"
 
