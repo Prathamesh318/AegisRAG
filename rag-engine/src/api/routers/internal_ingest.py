@@ -81,6 +81,17 @@ async def handle_internal_ingest(request: IngestionRequest):
     )
 
 
+@router.get("/documents/{document_id}/chunks")
+async def get_document_chunks(document_id: str):
+    """Fetch ordered chunks for a document from Elasticsearch (used for document preview fallback)."""
+    try:
+        chunks = await elasticsearch_client.get_document_chunks(document_id)
+    except Exception as exc:
+        logger.warning("Failed to fetch chunks for %s: %s", document_id, exc)
+        chunks = []
+    return {"document_id": document_id, "chunks": chunks}
+
+
 @router.delete("/documents/{document_id}")
 async def delete_document_chunks(document_id: str):
     """Purge all chunks and graph data for a document across Milvus, Elasticsearch, and Neo4j."""
