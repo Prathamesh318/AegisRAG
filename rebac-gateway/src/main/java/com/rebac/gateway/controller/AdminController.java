@@ -1,6 +1,7 @@
 package com.rebac.gateway.controller;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
@@ -41,6 +42,7 @@ import com.rebac.gateway.repository.GroupRepository;
 import com.rebac.gateway.repository.QueryTraceRepository;
 import com.rebac.gateway.repository.UserRepository;
 import com.rebac.gateway.service.AuditService;
+import com.rebac.gateway.service.MinioStorageService;
 import com.rebac.gateway.service.TupleManagerService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -50,8 +52,8 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * Admin endpoints for ingestion, document purge, audit trail,
- * OpenFGA access explanation, group management, and analytics.
+ * Admin endpoints for ingestion (with MinIO blob storage), document purge,
+ * audit trail, OpenFGA Explain Access, group management, folder ReBAC, and analytics.
  */
 @RestController
 @RequestMapping("/api/v1/admin")
@@ -61,6 +63,8 @@ public class AdminController {
 
     private static final List<String> DEFAULT_GROUPS =
             List.of("engineering", "finance", "exec", "leadership", "hr");
+    private static final List<String> DEFAULT_FOLDERS =
+            List.of("engineering-docs", "finance-docs", "api-specs");
 
     private final DocumentRepository documentRepository;
     private final DocumentPermissionRepository documentPermissionRepository;
@@ -73,6 +77,7 @@ public class AdminController {
     private final AuditService auditService;
     private final RagEngineClient ragEngineClient;
     private final TupleManagerService tupleManagerService;
+    private final MinioStorageService minioStorageService;
     private final ObjectMapper objectMapper;
 
     @PostMapping("/ingest")
@@ -86,6 +91,18 @@ public class AdminController {
         String filePath = (request.filePath() != null && !request.filePath().isBlank())
                 ? request.filePath()
                 : "/data/documents/" + documentId + ".txt";
+
+        String objectKey = null;
+        if (request.content() != null && !request.content().isBlank()) {
+            String candidateKey = documentId + "/" + sanitizeFilename(request.title()) + ".txt";
+            if (minioStorageService.putObject(
+                    candidateKey,
+                    request.content().getBytes(StandardCharsets.UTF_8),
+                    request.mimeType() != null && !request.mimeType().isBlank() ? request.mimeType() : "text/plain")) {
+                objectKey = candidateKey;
+                filePath = "minio://" + minioStorageService.getBucket() + "/" + objectKey;
+            }
+        }
 
         Document document = Document.builder()
                 .documentId(documentId)
@@ -103,6 +120,10 @@ public class AdminController {
         message.put("file_path", filePath);
         message.put("mime_type", request.mimeType() != null ? request.mimeType() : "");
         message.put("source_id", request.sourceId() != null ? request.sourceId() : "");
+        if (objectKey != null) {
+            message.put("minio_bucket", minioStorageService.getBucket());
+            message.put("minio_object_key", objectKey);
+        }
         if (request.content() != null && !request.content().isBlank()) {
             message.put("content", request.content());
         }
@@ -124,7 +145,7 @@ public class AdminController {
     }
 
     @PostMapping(value = "/documents/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    @Operation(summary = "Upload a file (.txt, .md, .pdf, .docx) directly from Swagger UI (Admin only)")
+    @Operation(summary = "Upload a file (.txt, .md, .pdf, .docx), store in MinIO, and queue indexing (Admin only)")
     public ResponseEntity<Map<String, String>> uploadDocument(
             @AuthenticationPrincipal Jwt jwt,
             @RequestPart("file") MultipartFile file,
@@ -136,11 +157,18 @@ public class AdminController {
         String originalName = file.getOriginalFilename() != null ? file.getOriginalFilename() : documentId + ".txt";
         String resolvedTitle = (title != null && !title.isBlank()) ? title : originalName;
         String mimeType = file.getContentType() != null ? file.getContentType() : "text/plain";
+        byte[] bytes = file.getBytes();
+
+        String objectKey = documentId + "/" + originalName.replaceAll("[\\\\/]+", "_");
+        boolean storedInMinio = minioStorageService.putObject(objectKey, bytes, mimeType);
+        String storedPath = storedInMinio
+                ? "minio://" + minioStorageService.getBucket() + "/" + objectKey
+                : "/uploads/" + originalName;
 
         Document document = Document.builder()
                 .documentId(documentId)
                 .title(resolvedTitle)
-                .filePath("/uploads/" + originalName)
+                .filePath(storedPath)
                 .mimeType(mimeType)
                 .ingestionStatus(Document.IngestionStatus.PENDING)
                 .build();
@@ -153,7 +181,12 @@ public class AdminController {
         message.put("file_path", originalName);
         message.put("mime_type", mimeType);
         message.put("source_id", sourceId != null ? sourceId : "");
-        message.put("content_base64", Base64.getEncoder().encodeToString(file.getBytes()));
+        if (storedInMinio) {
+            message.put("minio_bucket", minioStorageService.getBucket());
+            message.put("minio_object_key", objectKey);
+        } else {
+            message.put("content_base64", Base64.getEncoder().encodeToString(bytes));
+        }
 
         rabbitTemplate.convertAndSend(
                 RabbitConfig.INGESTION_EXCHANGE,
@@ -162,13 +195,16 @@ public class AdminController {
         );
 
         auditService.logIngestionEvent(userId, documentId, "upload_triggered", "PENDING");
-        log.info("File upload queued by {}: documentId={}, filename={}", userId, documentId, originalName);
+        log.info("File upload queued by {}: documentId={}, filename={}, minio={}",
+                userId, documentId, originalName, storedInMinio);
 
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
                 "documentId", documentId,
                 "title", resolvedTitle,
                 "status", "PENDING",
-                "message", "File uploaded and queued for indexing"
+                "message", storedInMinio
+                        ? "File stored in MinIO and queued for indexing"
+                        : "File uploaded and queued for indexing"
         ));
     }
 
@@ -186,13 +222,21 @@ public class AdminController {
 
     @DeleteMapping("/documents/{documentId}")
     @Transactional
-    @Operation(summary = "Delete a document from all retrieval stores, OpenFGA, and PostgreSQL (Admin only)")
+    @Operation(summary = "Delete a document from MinIO, all retrieval stores, OpenFGA, and PostgreSQL (Admin only)")
     public ResponseEntity<Map<String, Object>> deleteDocument(
             @AuthenticationPrincipal Jwt jwt,
             @PathVariable String documentId) {
 
         Document doc = documentRepository.findById(documentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Document", documentId));
+
+        if (doc.getFilePath() != null && doc.getFilePath().startsWith("minio://")) {
+            String rest = doc.getFilePath().substring("minio://".length());
+            int slash = rest.indexOf('/');
+            if (slash >= 0) {
+                minioStorageService.deleteObject(rest.substring(slash + 1));
+            }
+        }
 
         try {
             ragEngineClient.deleteDocument(documentId);
@@ -312,6 +356,102 @@ public class AdminController {
         }
 
         return ResponseEntity.ok(result);
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // FOLDER HIERARCHY & INHERITANCE (OPENFGA)
+    // ═══════════════════════════════════════════════════════════
+
+    @GetMapping("/folders")
+    @Operation(summary = "List OpenFGA folders, their permissions, and inherited child documents")
+    public ResponseEntity<List<Map<String, Object>>> listFolders() {
+        Set<String> folderIds = new LinkedHashSet<>(DEFAULT_FOLDERS);
+        Map<String, List<Map<String, String>>> childDocsByFolder = new HashMap<>();
+
+        for (Document d : documentRepository.findAll()) {
+            for (var entry : tupleManagerService.listObjectPermissions("document", d.getDocumentId())) {
+                if ("folder".equalsIgnoreCase(entry.getSubjectType()) && "parent_folder".equals(entry.getRelation())) {
+                    String fId = entry.getSubjectId();
+                    folderIds.add(fId);
+                    childDocsByFolder.computeIfAbsent(fId, k -> new ArrayList<>())
+                            .add(Map.of("documentId", d.getDocumentId(), "title", d.getTitle()));
+                }
+            }
+        }
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (String folderId : folderIds) {
+            List<PermissionDTO.PermissionEntry> perms =
+                    tupleManagerService.listObjectPermissions("folder", folderId);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("folderId", folderId);
+            row.put("permissions", perms);
+            row.put("documents", childDocsByFolder.getOrDefault(folderId, List.of()));
+            result.add(row);
+        }
+        return ResponseEntity.ok(result);
+    }
+
+    @PostMapping("/folders/{folderId}/permissions")
+    @Operation(summary = "Grant or revoke a permission or parent tuple on an OpenFGA folder")
+    public ResponseEntity<Map<String, Object>> updateFolderPermission(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable String folderId,
+            @RequestBody FolderPermissionRequest request) {
+
+        String subjType = (request.subjectType() != null && !request.subjectType().isBlank())
+                ? request.subjectType().trim() : "group";
+        String subjId = request.subjectId().trim();
+        String rel = (request.relation() != null && !request.relation().isBlank())
+                ? request.relation().trim() : "viewer";
+        String action = request.action() != null ? request.action().trim().toLowerCase() : "grant";
+
+        if ("revoke".equals(action)) {
+            tupleManagerService.deleteRelationship(subjType, subjId, rel, "folder", folderId);
+        } else {
+            tupleManagerService.writeRelationship(subjType, subjId, rel, "folder", folderId);
+        }
+
+        auditService.logAdminAction(jwt.getSubject(), "folder", folderId,
+                action + "_folder_permission", subjType + ":" + subjId + "#" + rel);
+
+        return ResponseEntity.ok(Map.of(
+                "folderId", folderId,
+                "subjectType", subjType,
+                "subjectId", subjId,
+                "relation", rel,
+                "action", action
+        ));
+    }
+
+    @PostMapping("/documents/{documentId}/folder")
+    @Operation(summary = "Attach or detach a document from a parent folder for inherited OpenFGA access")
+    public ResponseEntity<Map<String, Object>> setDocumentFolder(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable String documentId,
+            @RequestBody DocumentFolderRequest request) {
+
+        if (!documentRepository.existsById(documentId)) {
+            throw new ResourceNotFoundException("Document", documentId);
+        }
+
+        String folderId = request.folderId().trim();
+        String action = request.action() != null ? request.action().trim().toLowerCase() : "attach";
+
+        if ("detach".equals(action)) {
+            tupleManagerService.deleteRelationship("folder", folderId, "parent_folder", "document", documentId);
+        } else {
+            tupleManagerService.writeRelationship("folder", folderId, "parent_folder", "document", documentId);
+        }
+
+        auditService.logAdminAction(jwt.getSubject(), "document", documentId,
+                action + "_parent_folder", "folder:" + folderId);
+
+        return ResponseEntity.ok(Map.of(
+                "documentId", documentId,
+                "folderId", folderId,
+                "action", action
+        ));
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -501,6 +641,11 @@ public class AdminController {
         return ids;
     }
 
+    private String sanitizeFilename(String input) {
+        if (input == null || input.isBlank()) return "document";
+        return input.trim().replaceAll("[^A-Za-z0-9._-]+", "_");
+    }
+
     public record IngestRequest(
             @NotBlank String title,
             String filePath,
@@ -513,5 +658,17 @@ public class AdminController {
             @NotBlank String memberId,
             String memberType,
             String relation
+    ) {}
+
+    public record FolderPermissionRequest(
+            @NotBlank String subjectId,
+            String subjectType,
+            String relation,
+            String action
+    ) {}
+
+    public record DocumentFolderRequest(
+            @NotBlank String folderId,
+            String action
     ) {}
 }
