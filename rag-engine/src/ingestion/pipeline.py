@@ -14,7 +14,7 @@ import re
 import tempfile
 from typing import Any, Optional
 
-from src.db import elasticsearch_client, milvus_client, neo4j_client
+from src.db import elasticsearch_client, milvus_client, minio_client, neo4j_client
 from src.generation.llm_gateway import generate_embeddings_batch
 
 logger = logging.getLogger(__name__)
@@ -41,26 +41,33 @@ def _extract_from_path(file_path: str, mime_type: Optional[str] = None) -> str:
         return f.read().strip()
 
 
-def extract_text(
+async def extract_text(
     file_path: str,
     mime_type: Optional[str] = None,
     content: Optional[str] = None,
     content_base64: Optional[str] = None,
+    minio_bucket: Optional[str] = None,
+    minio_object_key: Optional[str] = None,
 ) -> str:
-    """Extract plain text from inline content, base64-encoded file bytes, or a file on disk."""
+    """Extract plain text from inline content, MinIO object, base64 bytes, or a file on disk."""
     if content and content.strip():
         return content.strip()
 
-    if content_base64:
-        raw = base64.b64decode(content_base64)
-        suffix = os.path.splitext(file_path or "")[1] or ".txt"
+    raw_bytes: Optional[bytes] = None
+    if minio_object_key:
+        raw_bytes = await minio_client.download_object(minio_bucket, minio_object_key)
+    elif content_base64:
+        raw_bytes = base64.b64decode(content_base64)
+
+    if raw_bytes is not None:
+        suffix = os.path.splitext(minio_object_key or file_path or "")[1] or ".txt"
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-            tmp.write(raw)
+            tmp.write(raw_bytes)
             tmp.flush()
             return _extract_from_path(tmp.name, mime_type=mime_type)
 
     if not file_path or not os.path.exists(file_path):
-        raise FileNotFoundError(f"Document file not found and no inline content provided: {file_path}")
+        raise FileNotFoundError(f"Document file not found and no inline/MinIO content provided: {file_path}")
 
     return _extract_from_path(file_path, mime_type=mime_type)
 
@@ -129,13 +136,17 @@ async def ingest_document(
     source_id: str = "",
     content: Optional[str] = None,
     content_base64: Optional[str] = None,
+    minio_bucket: Optional[str] = None,
+    minio_object_key: Optional[str] = None,
 ) -> int:
     """Run extraction, chunking, embedding, and multi-store indexing for one document."""
-    text = extract_text(
+    text = await extract_text(
         file_path=file_path,
         mime_type=mime_type,
         content=content,
         content_base64=content_base64,
+        minio_bucket=minio_bucket,
+        minio_object_key=minio_object_key,
     )
     if not text:
         raise ValueError(f"Extracted empty content for document_id={document_id}")
