@@ -187,6 +187,31 @@ async def index_chunks(chunks: list[dict[str, Any]]) -> int:
     return len(chunks)
 
 
+async def get_document_chunks(document_id: str, limit: int = 100) -> list[dict[str, Any]]:
+    """Fetch ordered chunks for a document from Elasticsearch (for document preview fallback)."""
+    if _es_client is None:
+        raise RuntimeError("Elasticsearch not initialized.")
+
+    settings = get_settings()
+    resp = await _es_client.search(
+        index=settings.elasticsearch_index,
+        body={
+            "size": limit,
+            "query": {"term": {"document_id": document_id}},
+            "sort": [{"chunk_index": {"order": "asc"}}],
+        },
+    )
+    return [
+        {
+            "chunk_id": hit["_source"].get("chunk_id", hit["_id"]),
+            "chunk_index": hit["_source"].get("chunk_index", 0),
+            "title": hit["_source"].get("title", ""),
+            "content": hit["_source"].get("content", ""),
+        }
+        for hit in resp.get("hits", {}).get("hits", [])
+    ]
+
+
 async def delete_by_document_id(document_id: str) -> None:
     """Delete all chunks for a document from Elasticsearch."""
     if _es_client is None:
