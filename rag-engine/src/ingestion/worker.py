@@ -100,6 +100,8 @@ class IngestionWorker:
                 source_id=message.get("source_id", ""),
                 content=message.get("content") or None,
                 content_base64=message.get("content_base64") or None,
+                minio_bucket=message.get("minio_bucket") or None,
+                minio_object_key=message.get("minio_object_key") or None,
             )
             if self.loop and self.loop.is_running():
                 chunk_count = asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=300)
