@@ -230,6 +230,7 @@ public class QueryController {
                     .sessionId(request.getSessionId())
                     .userId(userId)
                     .originalQuery(request.getQuery())
+                    .rewrittenQuery(response.getRewrittenQuery())
                     .authorizedDocIds(toJsonString(authorizedIds))
                     .llmResponse(response.getAnswer())
                     .citations(response.getCitations() != null ? toJsonString(response.getCitations()) : null)
