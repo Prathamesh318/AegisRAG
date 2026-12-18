@@ -47,6 +47,10 @@ services:
       OPENFGA_API_URL: http://openfga:8080
       RAG_ENGINE_URL: http://rag-engine:8000
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      MINIO_ENDPOINT: http://milvus-minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: rag-documents
       MANAGEMENT_OTLP_TRACING_ENDPOINT: http://jaeger:4318/v1/traces
     ports:
       - "8080:8080" # Public API
@@ -83,6 +87,10 @@ services:
       REDIS_URL: redis://redis:6379/1
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
       GATEWAY_BASE_URL: http://rebac-gateway:8080
+      MINIO_ENDPOINT: http://milvus-minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: rag-documents
       OTLP_ENDPOINT: http://jaeger:4317
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
@@ -337,6 +345,8 @@ services:
       - "3000:3000"
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
 
