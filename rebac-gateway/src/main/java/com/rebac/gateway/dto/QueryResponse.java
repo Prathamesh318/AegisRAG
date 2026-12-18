@@ -27,6 +27,9 @@ public class QueryResponse {
     @JsonAlias("retrieval_strategy")
     private String retrievalStrategy;
 
+    @JsonAlias("rewritten_query")
+    private String rewrittenQuery;
+
     @JsonAlias("session_id")
     private String sessionId;
 
