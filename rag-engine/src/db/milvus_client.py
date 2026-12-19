@@ -6,6 +6,7 @@ for the RAG Engine. Adapted from the original src/db/milvus_client.py
 for the rag-engine microservice.
 """
 
+import asyncio
 import logging
 from typing import Any, Optional
 
@@ -114,14 +115,18 @@ async def vector_search(
 
     search_params = {"metric_type": "COSINE", "params": {"ef": 128}}
 
-    results = _collection.search(
-        data=[query_embedding],
-        anns_field="embedding",
-        param=search_params,
-        limit=top_k,
-        expr=filter_expr,
-        output_fields=["chunk_id", "document_id", "content", "chunk_index", "token_count"],
-    )
+    def _run_search():
+        return _collection.search(
+            data=[query_embedding],
+            anns_field="embedding",
+            param=search_params,
+            limit=top_k,
+            expr=filter_expr,
+            output_fields=["chunk_id", "document_id", "content", "chunk_index", "token_count"],
+            timeout=5.0,
+        )
+
+    results = await asyncio.wait_for(asyncio.to_thread(_run_search), timeout=6.0)
 
     hits = []
     for result in results[0]:
