@@ -30,7 +30,11 @@ def get_openai_client() -> openai.AsyncOpenAI:
         base_url = settings.openai_base_url.strip()
         if not base_url and settings.openai_api_key.startswith("sk-or-"):
             base_url = "https://openrouter.ai/api/v1"
-        kwargs: dict[str, Any] = {"api_key": settings.openai_api_key}
+        kwargs: dict[str, Any] = {
+            "api_key": settings.openai_api_key,
+            "timeout": 15.0,
+            "max_retries": 1,
+        }
         if base_url:
             kwargs["base_url"] = base_url
         _openai_client = openai.AsyncOpenAI(**kwargs)
