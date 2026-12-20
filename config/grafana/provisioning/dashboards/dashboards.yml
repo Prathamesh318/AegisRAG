@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: ReBAC RAG Dashboards
+    orgId: 1
+    folder: ReBAC-Secured RAG
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards
