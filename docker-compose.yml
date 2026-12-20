@@ -67,8 +67,8 @@ services:
       test: [ "CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health || exit 1" ]
       interval: 10s
       timeout: 10s
-      retries: 5
-      start_period: 30s
+      retries: 8
+      start_period: 60s
 
   # ── Python RAG Engine (Internal) ────────────────────────────
   rag-engine:
