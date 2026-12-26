@@ -65,7 +65,25 @@ export interface IngestStatusResponse {
   title?: string;
   status: string;
   chunkCount?: string;
+  retryCount?: string;
+  errorMessage?: string;
   message?: string;
+}
+
+export interface FailedDocumentItem {
+  documentId: string;
+  title: string;
+  filePath?: string;
+  mimeType?: string;
+  lastError?: string;
+  retryCount: number;
+  createdAt?: string;
+}
+
+export interface FailedIngestionsResponse {
+  dlqQueue: string;
+  dlqMessageCount: number;
+  failedDocuments: FailedDocumentItem[];
 }
 
 export interface PermissionEntry {
