@@ -6,6 +6,7 @@ import type {
   DocumentExplainResponse,
   DocumentItem,
   DocumentPermissionsResponse,
+  FailedIngestionsResponse,
   FolderItem,
   GroupItem,
   IngestStatusResponse,
@@ -499,6 +500,49 @@ export async function setDocumentFolder(
       method: "POST",
       headers: authHeaders(token),
       body: JSON.stringify({ folderId, action }),
+    }
+  );
+}
+
+export async function getFailedIngestions(token: string): Promise<FailedIngestionsResponse> {
+  return request<FailedIngestionsResponse>("/api/v1/admin/documents/failed", {
+    headers: authHeaders(token, false),
+  });
+}
+
+export async function retryFailedDocument(
+  token: string,
+  documentId: string
+): Promise<{ documentId: string; status: string; replayedFromDlq: boolean }> {
+  return request<{ documentId: string; status: string; replayedFromDlq: boolean }>(
+    `/api/v1/admin/documents/${encodeURIComponent(documentId)}/retry`,
+    {
+      method: "POST",
+      headers: authHeaders(token, false),
+    }
+  );
+}
+
+export async function replayAllDlq(
+  token: string
+): Promise<{ replayedCount: number; remainingDlqCount: number }> {
+  return request<{ replayedCount: number; remainingDlqCount: number }>(
+    "/api/v1/admin/dlq/replay-all",
+    {
+      method: "POST",
+      headers: authHeaders(token, false),
+    }
+  );
+}
+
+export async function purgeDlq(
+  token: string
+): Promise<{ dlqQueue: string; purgedCount: number; remainingDlqCount: number }> {
+  return request<{ dlqQueue: string; purgedCount: number; remainingDlqCount: number }>(
+    "/api/v1/admin/dlq",
+    {
+      method: "DELETE",
+      headers: authHeaders(token, false),
     }
   );
 }
