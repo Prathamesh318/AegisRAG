@@ -13,6 +13,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.amqp.core.QueueInformation;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -74,6 +76,7 @@ public class AdminController {
     private final QueryTraceRepository queryTraceRepository;
     private final OpenFgaClientWrapper openFgaClient;
     private final RabbitTemplate rabbitTemplate;
+    private final AmqpAdmin amqpAdmin;
     private final AuditService auditService;
     private final RagEngineClient ragEngineClient;
     private final TupleManagerService tupleManagerService;
@@ -211,13 +214,198 @@ public class AdminController {
     @GetMapping("/documents/{documentId}/status")
     public ResponseEntity<Map<String, String>> getIngestionStatus(@PathVariable String documentId) {
         return documentRepository.findById(documentId)
-                .map(doc -> ResponseEntity.ok(Map.of(
-                        "documentId", doc.getDocumentId(),
-                        "title", doc.getTitle(),
-                        "status", doc.getIngestionStatus().name(),
-                        "chunkCount", String.valueOf(doc.getChunkCount())
-                )))
+                .map(doc -> {
+                    Map<String, String> body = new LinkedHashMap<>();
+                    body.put("documentId", doc.getDocumentId());
+                    body.put("title", doc.getTitle());
+                    body.put("status", doc.getIngestionStatus().name());
+                    body.put("chunkCount", String.valueOf(doc.getChunkCount()));
+                    body.put("retryCount", String.valueOf(doc.getRetryCount() != null ? doc.getRetryCount() : 0));
+                    if (doc.getLastError() != null) {
+                        body.put("errorMessage", doc.getLastError());
+                    }
+                    return ResponseEntity.ok(body);
+                })
                 .orElse(ResponseEntity.notFound().build());
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // DLQ & FAILED INGESTION MANAGEMENT
+    // ═══════════════════════════════════════════════════════════
+
+    @GetMapping("/documents/failed")
+    @Operation(summary = "List documents in ERROR state along with RabbitMQ DLQ message count (Admin only)")
+    public ResponseEntity<Map<String, Object>> listFailedIngestions() {
+        List<Map<String, Object>> failed = documentRepository
+                .findByIngestionStatus(Document.IngestionStatus.ERROR).stream()
+                .sorted(Comparator.comparing(Document::getCreatedAt, Comparator.nullsLast(Comparator.reverseOrder())))
+                .map(doc -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("documentId", doc.getDocumentId());
+                    row.put("title", doc.getTitle());
+                    row.put("filePath", doc.getFilePath());
+                    row.put("mimeType", doc.getMimeType());
+                    row.put("lastError", doc.getLastError());
+                    row.put("retryCount", doc.getRetryCount() != null ? doc.getRetryCount() : 0);
+                    row.put("createdAt", doc.getCreatedAt() != null ? doc.getCreatedAt().toString() : null);
+                    return row;
+                })
+                .toList();
+
+        return ResponseEntity.ok(Map.of(
+                "dlqQueue", RabbitConfig.INGESTION_DLQ,
+                "dlqMessageCount", getDlqMessageCount(),
+                "failedDocuments", failed
+        ));
+    }
+
+    @PostMapping("/documents/{documentId}/retry")
+    @Transactional
+    @Operation(summary = "Retry ingestion for a failed document and drain matching DLQ message (Admin only)")
+    public ResponseEntity<Map<String, Object>> retryFailedDocument(
+            @AuthenticationPrincipal Jwt jwt,
+            @PathVariable String documentId,
+            @RequestBody(required = false) RetryOverrideRequest override) {
+
+        Document doc = documentRepository.findById(documentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Document", documentId));
+
+        Map<String, Object> dlqPayload = popMatchingDlqPayload(documentId);
+        Map<String, Object> message = dlqPayload != null
+                ? new HashMap<>(dlqPayload)
+                : buildIngestionMessageFromDocument(doc);
+
+        if (override != null && override.content() != null && !override.content().isBlank()) {
+            message.put("content", override.content());
+        }
+
+        doc.setIngestionStatus(Document.IngestionStatus.PENDING);
+        doc.setLastError(null);
+        doc.setRetryCount(0);
+        documentRepository.save(doc);
+
+        publishForRetry(message);
+
+        auditService.logAdminAction(jwt.getSubject(), "document", documentId,
+                "retry_ingestion", "Re-queued failed document '" + doc.getTitle() + "'");
+
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of(
+                "documentId", documentId,
+                "status", "PENDING",
+                "replayedFromDlq", dlqPayload != null
+        ));
+    }
+
+    @PostMapping("/dlq/replay-all")
+    @Transactional
+    @Operation(summary = "Replay all queued messages from ingestion.documents.dlq back to ingestion.exchange (Admin only)")
+    public ResponseEntity<Map<String, Object>> replayAllDlq(@AuthenticationPrincipal Jwt jwt) {
+        int replayed = 0;
+        for (int i = 0; i < 500; i++) {
+            Object raw = rabbitTemplate.receiveAndConvert(RabbitConfig.INGESTION_DLQ);
+            if (raw == null) break;
+            if (raw instanceof Map<?, ?> map) {
+                Map<String, Object> payload = new HashMap<>();
+                map.forEach((k, v) -> payload.put(String.valueOf(k), v));
+                Object docIdObj = payload.get("document_id");
+                if (docIdObj != null) {
+                    documentRepository.findById(String.valueOf(docIdObj)).ifPresent(doc -> {
+                        doc.setIngestionStatus(Document.IngestionStatus.PENDING);
+                        doc.setLastError(null);
+                        doc.setRetryCount(0);
+                        documentRepository.save(doc);
+                    });
+                }
+                publishForRetry(payload);
+                replayed++;
+            }
+        }
+
+        auditService.logAdminAction(jwt.getSubject(), "dlq", RabbitConfig.INGESTION_DLQ,
+                "replay_all_dlq", "Replayed " + replayed + " DLQ message(s)");
+
+        return ResponseEntity.ok(Map.of(
+                "replayedCount", replayed,
+                "remainingDlqCount", getDlqMessageCount()
+        ));
+    }
+
+    @DeleteMapping("/dlq")
+    @Operation(summary = "Purge all messages from ingestion.documents.dlq (Admin only)")
+    public ResponseEntity<Map<String, Object>> purgeDlq(@AuthenticationPrincipal Jwt jwt) {
+        int before = getDlqMessageCount();
+        amqpAdmin.purgeQueue(RabbitConfig.INGESTION_DLQ, false);
+        auditService.logAdminAction(jwt.getSubject(), "dlq", RabbitConfig.INGESTION_DLQ,
+                "purge_dlq", "Purged DLQ (previous count=" + before + ")");
+        return ResponseEntity.ok(Map.of(
+                "dlqQueue", RabbitConfig.INGESTION_DLQ,
+                "purgedCount", before,
+                "remainingDlqCount", getDlqMessageCount()
+        ));
+    }
+
+    private int getDlqMessageCount() {
+        try {
+            QueueInformation info = amqpAdmin.getQueueInfo(RabbitConfig.INGESTION_DLQ);
+            return info != null ? info.getMessageCount() : 0;
+        } catch (Exception e) {
+            log.warn("Unable to inspect DLQ queue info: {}", e.getMessage());
+            return 0;
+        }
+    }
+
+    private Map<String, Object> popMatchingDlqPayload(String documentId) {
+        List<Map<String, Object>> nonMatching = new ArrayList<>();
+        Map<String, Object> matched = null;
+
+        for (int i = 0; i < 200; i++) {
+            Object raw = rabbitTemplate.receiveAndConvert(RabbitConfig.INGESTION_DLQ);
+            if (raw == null) break;
+            if (raw instanceof Map<?, ?> map) {
+                Map<String, Object> entry = new HashMap<>();
+                map.forEach((k, v) -> entry.put(String.valueOf(k), v));
+                if (matched == null && documentId.equals(String.valueOf(entry.get("document_id")))) {
+                    matched = entry;
+                } else {
+                    nonMatching.add(entry);
+                }
+            }
+        }
+
+        for (Map<String, Object> other : nonMatching) {
+            rabbitTemplate.convertAndSend("", RabbitConfig.INGESTION_DLQ, other);
+        }
+        return matched;
+    }
+
+    private Map<String, Object> buildIngestionMessageFromDocument(Document doc) {
+        Map<String, Object> msg = new HashMap<>();
+        msg.put("document_id", doc.getDocumentId());
+        msg.put("title", doc.getTitle());
+        msg.put("file_path", doc.getFilePath() != null ? doc.getFilePath() : "");
+        msg.put("mime_type", doc.getMimeType() != null ? doc.getMimeType() : "");
+        msg.put("source_id", doc.getDataSource() != null ? doc.getDataSource().getSourceId() : "");
+        if (doc.getFilePath() != null && doc.getFilePath().startsWith("minio://")) {
+            String rest = doc.getFilePath().substring("minio://".length());
+            int slash = rest.indexOf('/');
+            if (slash > 0) {
+                msg.put("minio_bucket", rest.substring(0, slash));
+                msg.put("minio_object_key", rest.substring(slash + 1));
+            }
+        }
+        return msg;
+    }
+
+    private void publishForRetry(Map<String, Object> message) {
+        rabbitTemplate.convertAndSend(
+                RabbitConfig.INGESTION_EXCHANGE,
+                RabbitConfig.INGESTION_ROUTING_KEY,
+                message,
+                m -> {
+                    m.getMessageProperties().setHeader("x-retry-count", 0);
+                    return m;
+                }
+        );
     }
 
     @DeleteMapping("/documents/{documentId}")
@@ -671,4 +859,6 @@ public class AdminController {
             @NotBlank String folderId,
             String action
     ) {}
+
+    public record RetryOverrideRequest(String content) {}
 }
