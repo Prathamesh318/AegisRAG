@@ -28,7 +28,7 @@ public class InternalController {
     private final TupleManagerService tupleManagerService;
 
     /**
-     * Receive ingestion status updates from the Python rag-engine worker.
+     * Receive ingestion status updates and optional error details from the Python rag-engine worker.
      */
     @PutMapping("/documents/{documentId}/status")
     public ResponseEntity<Void> updateDocumentStatus(
@@ -43,13 +43,25 @@ public class InternalController {
         if (request.chunkCount() != null) {
             document.setChunkCount(request.chunkCount());
         }
+        if (request.retryCount() != null) {
+            document.setRetryCount(request.retryCount());
+        }
         if (status == Document.IngestionStatus.INDEXED) {
             document.setIngestedAt(Instant.now());
+            document.setLastError(null);
+        } else if (status == Document.IngestionStatus.PENDING) {
+            document.setLastError(null);
+        } else if (status == Document.IngestionStatus.ERROR) {
+            document.setLastError(
+                    request.errorMessage() != null && !request.errorMessage().isBlank()
+                            ? request.errorMessage()
+                            : "Ingestion failed (routed to DLQ)"
+            );
         }
         documentRepository.save(document);
 
-        log.info("Updated document status: documentId={}, status={}, chunkCount={}",
-                documentId, status, request.chunkCount());
+        log.info("Updated document status: documentId={}, status={}, chunkCount={}, retryCount={}",
+                documentId, status, request.chunkCount(), request.retryCount());
 
         return ResponseEntity.ok().build();
     }
@@ -73,7 +85,12 @@ public class InternalController {
         return ResponseEntity.ok().build();
     }
 
-    public record DocumentStatusUpdateRequest(String status, Integer chunkCount) {}
+    public record DocumentStatusUpdateRequest(
+            String status,
+            Integer chunkCount,
+            String errorMessage,
+            Integer retryCount
+    ) {}
 
     public record PermissionSyncRequest(
             String documentId,
@@ -82,4 +99,3 @@ public class InternalController {
         public record PermissionEntry(String subjectType, String subjectId, String relation) {}
     }
 }
-
